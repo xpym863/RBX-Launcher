@@ -2,7 +2,7 @@
 
 Современный, лёгкий и полностью автономный кастомный лаунчер (bootstrapper) для **Roblox** на Windows в стиле Bloxstrap, написанный на Python (`CustomTkinter` + `Pillow`).
 
-👉 **[Скачать готовую версию RBXLauncher.exe (v3.1)](https://github.com/xpym863/RBX-Launcher/releases/tag/v3.1)**
+👉 **[Скачать готовую версию RBXLauncher.exe (v3.5)](https://github.com/xpym863/RBX-Launcher/releases/download/3.5/RBX3.5.exe)**
 
 ---
 
