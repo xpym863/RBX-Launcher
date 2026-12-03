@@ -1,6 +1,6 @@
 # =================================================================
-# RBX Launcher v3.1 — лаунчер Roblox в стиле Bloxstrap
-# Иконка встроена: ищет icon.ico рядом, иначе рисует сам
+# RBX Launcher v3.7 — лаунчер Roblox в стиле Bloxstrap
+# Вход через браузер без внешних библиотек (cookie читаются с диска)
 # =================================================================
 import os
 import re
@@ -8,31 +8,315 @@ import io
 import sys
 import json
 import time
+import base64
 import ctypes
 import shutil
+import sqlite3
+import tempfile
 import colorsys
 import threading
 import subprocess
 import webbrowser
 import urllib.request
+import urllib.error
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Optional
 import customtkinter as ctk
+import tkinter as tk
 from tkinter import BooleanVar, messagebox, filedialog, PhotoImage
 import tkinter.font as tkfont
 from PIL import Image, ImageDraw, ImageFont, ImageChops
 
+CREATE_NO_WINDOW = 0x08000000
+FILE_ATTRIBUTE_HIDDEN = 0x02
+
 # =================================================================
-# ПУТИ (работает и как скрипт, и как .exe)
+# ПУТИ
 # =================================================================
+def script_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+def roblox_root() -> Path:
+    local = os.getenv("LOCALAPPDATA")
+    if not local:
+        raise EnvironmentError("Не удалось найти папку LOCALAPPDATA.")
+    return Path(local) / "Roblox"
+
 def app_dir() -> Path:
-    base = Path(os.getenv("LOCALAPPDATA") or Path.home()) / "RBX_Launcher"
-    base.mkdir(parents=True, exist_ok=True)
-    return base
+    """База для launcher_data: всегда корневая папка Roblox."""
+    return roblox_root()
 
 def res_dir() -> Path:
-    return Path(getattr(sys, "_MEIPASS", None) or app_dir())
+    return Path(getattr(sys, "_MEIPASS", None) or script_dir())
+
+def hide_folder(path: Path) -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        attrs = ctypes.windll.kernel32.GetFileAttributesW(str(path))
+        if attrs == -1:
+            print(f"[Скрытие] папка не найдена: {path}")
+            return False
+        ok = ctypes.windll.kernel32.SetFileAttributesW(str(path), attrs | FILE_ATTRIBUTE_HIDDEN)
+        if not ok:
+            print(f"[Скрытие] SetFileAttributesW вернул 0 для {path}")
+        return bool(ok)
+    except OSError as err:
+        print(f"[Скрытие] {err}")
+        return False
+
+def migrate_legacy_data(new_dir: Path) -> str:
+    old = script_dir() / "launcher_data"
+    if not old.exists() or old == new_dir:
+        return ""
+    moved = 0
+    for item in old.iterdir():
+        target = new_dir / item.name
+        if target.exists():
+            continue
+        try:
+            shutil.move(str(item), str(target))
+            moved += 1
+        except (OSError, shutil.Error) as err:
+            print(f"[Перенос] {item.name}: {err}")
+    return f"Старые данные перенесены в папку Roblox ({moved} объектов)" if moved else ""
+
+# =================================================================
+# AES-GCM НА ЧИСТОМ PYTHON + DPAPI (для cookie Chromium)
+# =================================================================
+def _build_sbox():
+    sb = [0] * 256
+    p = q = 1
+    while True:
+        p = (p ^ ((p << 1) & 0xFF) ^ (0x1B if p & 0x80 else 0)) & 0xFF
+        q = (q ^ ((q << 1) & 0xFF)) & 0xFF
+        q = (q ^ ((q << 2) & 0xFF)) & 0xFF
+        q = (q ^ ((q << 4) & 0xFF)) & 0xFF
+        if q & 0x80:
+            q = (q ^ 0x09) & 0xFF
+        x = q
+        for n in (1, 2, 3, 4):
+            x ^= ((q << n) | (q >> (8 - n))) & 0xFF
+        sb[p] = (x ^ 0x63) & 0xFF
+        if p == 1:
+            break
+    sb[0] = 0x63
+    return sb
+
+SBOX = _build_sbox()
+
+def _xtime(v):
+    return ((v << 1) ^ 0x1B) & 0xFF if v & 0x80 else (v << 1) & 0xFF
+
+def _aes_expand(key):
+    nk = len(key) // 4
+    nr = nk + 6
+    w = [list(key[4 * i:4 * i + 4]) for i in range(nk)]
+    rcon = 1
+    for i in range(nk, 4 * (nr + 1)):
+        t = list(w[i - 1])
+        if i % nk == 0:
+            t = [SBOX[b] for b in t[1:] + t[:1]]
+            t[0] ^= rcon
+            rcon = _xtime(rcon)
+        elif nk > 6 and i % nk == 4:
+            t = [SBOX[b] for b in t]
+        w.append([w[i - nk][j] ^ t[j] for j in range(4)])
+    return w, nr
+
+def _aes_encrypt(block, w, nr):
+    s = list(block)
+    for c in range(4):
+        for r in range(4):
+            s[4 * c + r] ^= w[c][r]
+    for rnd in range(1, nr + 1):
+        t = [0] * 16
+        for c in range(4):
+            for r in range(4):
+                t[4 * c + r] = SBOX[s[4 * ((c + r) % 4) + r]]
+        s = t
+        if rnd != nr:
+            t = [0] * 16
+            for c in range(4):
+                a = s[4 * c:4 * c + 4]
+                x = [_xtime(v) for v in a]
+                t[4 * c + 0] = x[0] ^ a[1] ^ x[1] ^ a[2] ^ a[3]
+                t[4 * c + 1] = a[0] ^ x[1] ^ a[2] ^ x[2] ^ a[3]
+                t[4 * c + 2] = a[0] ^ a[1] ^ x[2] ^ a[3] ^ x[3]
+                t[4 * c + 3] = a[0] ^ x[0] ^ a[1] ^ a[2] ^ x[3]
+            s = t
+        for c in range(4):
+            for r in range(4):
+                s[4 * c + r] ^= w[4 * rnd + c][r]
+    return bytes(s)
+
+def _gf_mul(x, y):
+    z = 0
+    v = y
+    for i in range(127, -1, -1):
+        if (x >> i) & 1:
+            z ^= v
+        v = (v >> 1) ^ 0xE1000000000000000000000000000000 if v & 1 else v >> 1
+    return z
+
+def _ghash(h, data):
+    y = 0
+    for i in range(0, len(data), 16):
+        block = data[i:i + 16].ljust(16, b"\x00")
+        y = _gf_mul(y ^ int.from_bytes(block, "big"), h)
+    return y.to_bytes(16, "big")
+
+def _aes_gcm_decrypt(key, nonce, ct, tag):
+    w, nr = _aes_expand(key)
+    h = int.from_bytes(_aes_encrypt(b"\x00" * 16, w, nr), "big")
+    j0 = nonce + b"\x00\x00\x00\x01"
+    lens = (0).to_bytes(8, "big") + (len(ct) * 8).to_bytes(8, "big")
+    s = _ghash(h, ct + b"\x00" * ((-len(ct)) % 16) + lens)
+    expect = bytes(a ^ b for a, b in zip(s, _aes_encrypt(j0, w, nr)))
+    if expect != tag:
+        raise ValueError("проверка целостности cookie не прошла")
+    out = bytearray()
+    counter = int.from_bytes(j0, "big")
+    for i in range(0, len(ct), 16):
+        counter = (counter & ~0xFFFFFFFF) | ((counter + 1) & 0xFFFFFFFF)
+        ks = _aes_encrypt(counter.to_bytes(16, "big"), w, nr)
+        out.extend(bytes(a ^ b for a, b in zip(ct[i:i + 16], ks)))
+    return bytes(out)
+
+def _dpapi(blob: bytes) -> bytes:
+    class BLOB(ctypes.Structure):
+        _fields_ = [("cbData", ctypes.c_uint32), ("pbData", ctypes.POINTER(ctypes.c_char))]
+    buf = ctypes.create_string_buffer(blob, len(blob))
+    din = BLOB(len(blob), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+    dout = BLOB()
+    ok = ctypes.windll.crypt32.CryptUnprotectData(ctypes.byref(din), None, None, None, None, 0,
+                                                  ctypes.byref(dout))
+    if not ok:
+        raise OSError("Windows не смогла расшифровать ключ браузера (DPAPI)")
+    try:
+        return ctypes.string_at(dout.pbData, dout.cbData)
+    finally:
+        ctypes.windll.kernel32.LocalFree(dout.pbData)
+
+def _chromium_key(root: Path) -> bytes:
+    data = json.loads((root / "Local State").read_text(encoding="utf-8"))
+    enc = base64.b64decode(data["os_crypt"]["encrypted_key"])
+    if not enc.startswith(b"DPAPI"):
+        raise ValueError("неизвестный формат ключа браузера")
+    return _dpapi(enc[5:])
+
+def _clean_cookie(plain: bytes) -> str:
+    idx = plain.find(b"_|WARNING")
+    if idx >= 0:
+        return plain[idx:].decode("utf-8", errors="ignore").strip()
+    if len(plain) > 32:
+        try:
+            return plain[32:].decode("utf-8").strip()
+        except UnicodeDecodeError as err:
+            print(f"[Cookie] хвост не декодируется: {err}")
+    try:
+        return plain.decode("utf-8").strip()
+    except UnicodeDecodeError as err:
+        print(f"[Cookie] значение не декодируется: {err}")
+        return ""
+
+def _cookie_stores():
+    la = Path(os.getenv("LOCALAPPDATA", ""))
+    ap = Path(os.getenv("APPDATA", ""))
+    roots = [("Chrome", la / "Google" / "Chrome" / "User Data"),
+             ("Edge", la / "Microsoft" / "Edge" / "User Data"),
+             ("Yandex", la / "Yandex" / "YandexBrowser" / "User Data"),
+             ("Brave", la / "BraveSoftware" / "Brave-Browser" / "User Data"),
+             ("Opera", ap / "Opera Software" / "Opera Stable")]
+    for name, root in roots:
+        if not root.is_dir():
+            continue
+        cands = [root / "Network" / "Cookies"]
+        try:
+            for sub in root.iterdir():
+                if sub.is_dir():
+                    cands.append(sub / "Network" / "Cookies")
+        except OSError as err:
+            print(f"[Cookie] {name}: {err}")
+        for db in cands:
+            if db.is_file():
+                yield name, "chromium", db, root
+    ff = ap / "Mozilla" / "Firefox" / "Profiles"
+    if ff.is_dir():
+        try:
+            for sub in ff.iterdir():
+                db = sub / "cookies.sqlite"
+                if db.is_file():
+                    yield "Firefox", "firefox", db, None
+        except OSError as err:
+            print(f"[Cookie] Firefox: {err}")
+
+def read_roblox_cookie(prefer="Авто"):
+    """Ищет .ROBLOSECURITY в браузерах. Возвращает (cookie, источник, ошибка)."""
+    errors = []
+    found_encrypted = False
+    for name, kind, db, root in _cookie_stores():
+        if prefer != "Авто" and name != prefer:
+            continue
+        tmpdir = None
+        try:
+            tmpdir = Path(tempfile.mkdtemp(prefix="rbxck_"))
+            copy = tmpdir / "c.db"
+            shutil.copy2(db, copy)
+            for suf in ("-wal", "-shm"):
+                side = Path(str(db) + suf)
+                if side.exists():
+                    shutil.copy2(side, Path(str(copy) + suf))
+            con = sqlite3.connect(str(copy))
+            try:
+                if kind == "firefox":
+                    rows = con.execute(
+                        "SELECT value FROM moz_cookies WHERE name='.ROBLOSECURITY'").fetchall()
+                    for (val,) in rows:
+                        if val and len(val) > 50:
+                            return val, name, None
+                else:
+                    key = _chromium_key(root)
+                    rows = con.execute(
+                        "SELECT value, encrypted_value FROM cookies WHERE name='.ROBLOSECURITY'").fetchall()
+                    for val, enc in rows:
+                        if val and len(val) > 50:
+                            return val, name, None
+                        if not enc:
+                            continue
+                        found_encrypted = True
+                        if enc[:3] in (b"v10", b"v11"):
+                            plain = _aes_gcm_decrypt(key, enc[3:15], enc[15:-16], enc[-16:])
+                            text = _clean_cookie(plain)
+                            if text:
+                                return text, name, None
+                        elif enc[:3] == b"v20":
+                            errors.append(f"{name}: включена новая защита Chrome (App-Bound), "
+                                          f"возьмите Firefox или вставьте cookie вручную")
+                        else:
+                            text = _clean_cookie(_dpapi(enc))
+                            if text:
+                                return text, name, None
+            finally:
+                con.close()
+        except (OSError, sqlite3.Error, ValueError, KeyError, json.JSONDecodeError) as err:
+            errors.append(f"{name}: {err}")
+        finally:
+            if tmpdir:
+                try:
+                    shutil.rmtree(tmpdir)
+                except OSError as err:
+                    print(f"[Cookie] временная папка не удалена: {err}")
+    if errors:
+        return None, None, "; ".join(errors[:2])
+    if found_encrypted:
+        return None, None, "Cookie найден, но расшифровать не удалось"
+    return None, None, "В браузерах нет входа на roblox.com — войдите на сайте"
+
+BROWSERS = ["Авто", "Chrome", "Edge", "Yandex", "Brave", "Opera", "Firefox"]
 
 # =================================================================
 # ПАЛИТРА
@@ -85,12 +369,88 @@ def pil_font(size, bold=True):
     for n in names:
         try:
             return ImageFont.truetype(n, size)
-        except Exception:
-            pass
+        except OSError as err:
+            print(f"[Шрифт {n}] {err}")
     return ImageFont.load_default()
 
+def fmt_duration(seconds) -> str:
+    seconds = int(seconds)
+    if seconds < 60:
+        return "<1 мин"
+    h, m = divmod(seconds // 60, 60)
+    return f"{h} ч {m} мин" if h else f"{m} мин"
+
+def fmt_clock(seconds) -> str:
+    s = int(seconds)
+    h, rem = divmod(s, 3600)
+    m, sec = divmod(rem, 60)
+    return f"{h:02d}:{m:02d}:{sec:02d}"
+
+def connection_grade(ping):
+    if ping <= 0:
+        return "нет данных", MUTED
+    if ping <= 60:
+        return "отлично", GREEN
+    if ping <= 110:
+        return "хорошо", mix(GREEN, AMBER, 0.5)
+    if ping <= 180:
+        return "средне", AMBER
+    return "далеко", RED
+
+def region_hint(ping):
+    if ping <= 0:
+        return "регион неизвестен"
+    if ping <= 45:
+        return "≈ рядом / Вост. EU"
+    if ping <= 90:
+        return "≈ Европа"
+    if ping <= 150:
+        return "≈ дальний EU / US"
+    if ping <= 250:
+        return "≈ США / Азия"
+    return "≈ другой континент"
+
 # =================================================================
-# ГРАФИКА: баннер, лого, аватарки, курсоры, ИКОНКА
+# ПРОЦЕССЫ ROBLOX
+# =================================================================
+def _hidden_startup():
+    if sys.platform == "win32":
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 0
+        return si
+    return None
+
+def roblox_running() -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        res = subprocess.run(["tasklist", "/FI", "IMAGENAME eq RobloxPlayerBeta.exe", "/NH"],
+                             capture_output=True, text=True, encoding="utf-8", errors="ignore",
+                             timeout=10, creationflags=CREATE_NO_WINDOW, startupinfo=_hidden_startup())
+    except (OSError, subprocess.SubprocessError) as err:
+        print(f"[Процессы] tasklist: {err}")
+        return False
+    return "RobloxPlayerBeta.exe" in res.stdout
+
+def kill_roblox():
+    if sys.platform != "win32":
+        return False, "Kill Switch доступен только на Windows"
+    try:
+        res = subprocess.run(["taskkill", "/F", "/IM", "RobloxPlayerBeta.exe", "/T"],
+                             capture_output=True, text=True, encoding="utf-8", errors="ignore",
+                             timeout=15, creationflags=CREATE_NO_WINDOW, startupinfo=_hidden_startup())
+    except (OSError, subprocess.SubprocessError) as err:
+        return False, f"Не удалось выполнить taskkill: {err}"
+    if res.returncode == 0:
+        return True, "Roblox принудительно закрыт"
+    low = (res.stdout + res.stderr).lower()
+    if res.returncode == 128 or "not found" in low or "не найден" in low:
+        return False, "Roblox сейчас не запущен"
+    return False, f"taskkill вернул код {res.returncode}"
+
+# =================================================================
+# ГРАФИКА
 # =================================================================
 def make_banner(w, h, accent):
     w, h = max(200, int(w)), max(80, int(h))
@@ -127,8 +487,9 @@ def make_avatar(name, seed, size=84):
     col = hx((r * 255, g * 255, b * 255))
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
-    d.rounded_rectangle([0, 0, size - 1, size - 1], radius=18, fill=rgb(col))
-    d.rounded_rectangle([0, 0, size - 1, size // 2], radius=18, fill=rgb(mix(col, "#FFFFFF", 0.14)))
+    radius = max(8, int(size * 0.22))
+    d.rounded_rectangle([0, 0, size - 1, size - 1], radius=radius, fill=rgb(col))
+    d.rounded_rectangle([0, 0, size - 1, size // 2], radius=radius, fill=rgb(mix(col, "#FFFFFF", 0.14)))
     letter = (name or "R").strip()[:1].upper() or "R"
     d.text((size / 2, size / 2 + 2), letter, font=pil_font(int(size * 0.45)), fill=(255, 255, 255), anchor="mm")
     return img
@@ -172,7 +533,6 @@ CURSOR_PRESETS = [("white", "Классика"), ("black", "Чёрный"), ("ne
                   ("cross", "Прицел"), ("dot", "Точка"), ("minimal", "Минимал")]
 
 def make_icon_master(s=512):
-    """Иконка приложения: градиентная плитка с буквой R."""
     top, mid, bot = "#4FA3FF", "#3D8BFF", "#8B5CF6"
     grad = Image.new("RGB", (s, s))
     gd = ImageDraw.Draw(grad)
@@ -180,19 +540,16 @@ def make_icon_master(s=512):
         t = y / (s - 1)
         c = rgb(mix(top, mid, t / 0.55)) if t < 0.55 else rgb(mix(mid, bot, (t - 0.55) / 0.45))
         gd.line([(0, y), (s, y)], fill=c)
-
     mask = Image.new("L", (s, s), 0)
     ImageDraw.Draw(mask).rounded_rectangle([0, 0, s - 1, s - 1], radius=int(s * 0.235), fill=255)
     tile = Image.new("RGBA", (s, s), (0, 0, 0, 0))
     tile.paste(grad, (0, 0), mask)
-
     ov = Image.new("RGBA", (s, s), (0, 0, 0, 0))
     od = ImageDraw.Draw(ov)
     od.ellipse([s * 0.45, -s * 0.25, s * 1.05, s * 0.45], fill=(255, 255, 255, 46))
     od.ellipse([s * 0.62, s * 0.02, s * 1.02, s * 0.40], fill=(255, 255, 255, 38))
     od.ellipse([-s * 0.30, s * 0.55, s * 0.50, s * 1.25], fill=(20, 10, 60, 80))
-    step = max(8, s // 9)
-    for i in range(-s, s, step):
+    for i in range(-s, s, max(8, s // 9)):
         od.line([(i, 0), (i + s, s)], fill=(255, 255, 255, 12), width=max(2, s // 72))
     od.rounded_rectangle([s * 0.05, s * 0.045, s * 0.95, s * 0.50],
                          radius=int(s * 0.19), fill=(255, 255, 255, 24))
@@ -201,7 +558,6 @@ def make_icon_master(s=512):
                          radius=int(s * 0.235) - b, outline=(255, 255, 255, 60), width=b)
     ov.putalpha(ImageChops.multiply(ov.getchannel("A"), mask))
     tile = Image.alpha_composite(tile, ov)
-
     tl = Image.new("RGBA", (s, s), (0, 0, 0, 0))
     td = ImageDraw.Draw(tl)
     f = pil_font(int(s * 0.58))
@@ -220,12 +576,13 @@ def export_icon(folder: Path) -> Path:
     return folder / "icon.ico"
 
 def find_or_make_icon(data_dir: Path) -> Optional[Path]:
-    for p in (res_dir() / "icon.ico", app_dir() / "icon.ico", data_dir / "icon.ico"):
+    for p in (res_dir() / "icon.ico", script_dir() / "icon.ico", data_dir / "icon.ico"):
         if p.exists():
             return p
     try:
         return export_icon(data_dir)
-    except Exception:
+    except OSError as err:
+        print(f"[Иконка] не удалось создать: {err}")
         return None
 
 def setup_window_icon(window, data_dir: Path):
@@ -234,30 +591,171 @@ def setup_window_icon(window, data_dir: Path):
         return
     try:
         window.iconbitmap(default=str(ico))
-    except Exception:
+    except tk.TclError as err:
+        print(f"[Иконка] iconbitmap(default): {err}")
         try:
             window.iconbitmap(str(ico))
-        except Exception:
-            pass
+        except tk.TclError as err2:
+            print(f"[Иконка] iconbitmap: {err2}")
     png = ico.with_suffix(".png")
     if png.exists():
         try:
             ph = PhotoImage(file=str(png))
             window.iconphoto(True, ph)
             window._icon_photo = ph
-        except Exception:
-            pass
+        except tk.TclError as err:
+            print(f"[Иконка] iconphoto: {err}")
 
 def set_taskbar_id():
     if sys.platform == "win32":
         try:
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("RBX.Launcher.v3")
-        except Exception:
-            pass
+        except OSError as err:
+            print(f"[Панель задач] {err}")
+
+# =================================================================
+# ВВОД В CTkEntry
+# =================================================================
+VK_V, VK_C, VK_X, VK_A = 86, 67, 88, 65
+SYM_V = {"v", "cyrillic_em", "м"}
+SYM_C = {"c", "cyrillic_es", "с"}
+SYM_X = {"x", "cyrillic_che", "ч"}
+SYM_A = {"a", "cyrillic_ef", "а"}
+
+def inner_entry(ctk_entry):
+    w = getattr(ctk_entry, "_entry", None)
+    if not isinstance(w, tk.Entry):
+        raise TypeError("У CTkEntry нет внутреннего tk.Entry — проверьте версию customtkinter")
+    return w
+
+def clipboard_text(widget):
+    try:
+        return widget.clipboard_get()
+    except tk.TclError:
+        return ""      # буфер пуст или в нём не текст — сообщит вызывающий код
+
+def one_line(text):
+    return " ".join(text.split())
+
+def entry_copy(ctk_entry):
+    w = inner_entry(ctk_entry)
+    if not w.select_present():
+        return False
+    w.clipboard_clear()
+    w.clipboard_append(w.get()[w.index("sel.first"):w.index("sel.last")])
+    return True
+
+def entry_cut(ctk_entry):
+    if not entry_copy(ctk_entry):
+        return False
+    ctk_entry.delete("sel.first", "sel.last")
+    return True
+
+def entry_paste(ctk_entry, replace_all=False):
+    w = inner_entry(ctk_entry)
+    if str(w.cget("state")) == "disabled":
+        return False
+    text = one_line(clipboard_text(w))
+    if not text:
+        return False
+    if replace_all:
+        ctk_entry.delete(0, "end")
+    elif w.select_present():
+        ctk_entry.delete("sel.first", "sel.last")
+    ctk_entry.insert(w.index("insert"), text)
+    w.icursor("insert")
+    w.xview("insert")
+    return True
+
+def attach_entry_editing(ctk_entry, report=None, accent="#3D8BFF"):
+    w = inner_entry(ctk_entry)
+
+    def say(msg):
+        if report is None:
+            print(f"[Ввод] {msg}")
+        else:
+            report(msg, "warn")
+
+    def do_paste(event=None):
+        if not entry_paste(ctk_entry):
+            say("Буфер обмена пуст или поле заблокировано")
+        return "break"
+
+    def do_copy(event=None):
+        if not entry_copy(ctk_entry):
+            say("Нет выделенного текста")
+        return "break"
+
+    def do_cut(event=None):
+        if not entry_cut(ctk_entry):
+            say("Нет выделенного текста")
+        return "break"
+
+    def do_all(event=None):
+        w.select_range(0, "end")
+        w.icursor("end")
+        return "break"
+
+    def do_clear(event=None):
+        ctk_entry.delete(0, "end")
+        return "break"
+
+    def on_control(event):
+        sym = (event.keysym or "").lower()
+        code = event.keycode
+        if code == VK_V or sym in SYM_V:
+            return do_paste()
+        if code == VK_C or sym in SYM_C:
+            return do_copy()
+        if code == VK_X or sym in SYM_X:
+            return do_cut()
+        if code == VK_A or sym in SYM_A:
+            return do_all()
+        return None
+
+    menu = tk.Menu(w, tearoff=0, bg=CARD2, fg=TEXT, bd=0, relief="flat",
+                   activebackground=accent, activeforeground="#FFFFFF",
+                   disabledforeground=MUTED, font=("Segoe UI", 10))
+    menu.add_command(label="Вырезать", command=do_cut)
+    menu.add_command(label="Копировать", command=do_copy)
+    menu.add_command(label="Вставить", command=do_paste)
+    menu.add_separator()
+    menu.add_command(label="Выделить всё", command=do_all)
+    menu.add_command(label="Очистить", command=do_clear)
+
+    def refresh_menu():
+        sel = bool(w.select_present())
+        has = bool(w.get())
+        edit = str(w.cget("state")) != "disabled"
+        clip = bool(one_line(clipboard_text(w)))
+        menu.entryconfigure(0, state="normal" if sel and edit else "disabled")
+        menu.entryconfigure(1, state="normal" if sel else "disabled")
+        menu.entryconfigure(2, state="normal" if clip and edit else "disabled")
+        menu.entryconfigure(4, state="normal" if has else "disabled")
+        menu.entryconfigure(5, state="normal" if has and edit else "disabled")
+
+    def popup(event):
+        w.focus_set()
+        refresh_menu()
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+        return "break"
+
+    w.bind("<Control-KeyPress>", on_control)
+    w.bind("<Shift-Insert>", do_paste)
+    w.bind("<Button-3>", popup)
+    ctk_entry._edit_menu = menu
+    return menu
 
 # =================================================================
 # ЯДРО
 # =================================================================
+class ApiError(Exception):
+    pass
+
+
 class RobloxCore:
     DEFAULT_XML = """<roblox xmlns:xmime="http://www.w3.org/2005/05/xmlmime" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://www.roblox.com/roblox.xsd" version="4">
 \t<Item class="UserGameSettings" referent="RBX0">
@@ -277,12 +775,10 @@ class RobloxCore:
     }
     MANAGED_FLAGS = ["DFIntTaskSchedulerTargetFps", "FFlagDebugDisplayFPS",
                      "FFlagDisablePostFx"] + list(RENDER_FLAGS.values())
+    UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
 
     def __init__(self):
-        local = os.getenv("LOCALAPPDATA")
-        if not local:
-            raise EnvironmentError("Не удалось найти папку LOCALAPPDATA.")
-        self.roblox_root = Path(local) / "Roblox"
+        self.roblox_root = roblox_root()
         self.versions_dir = self.roblox_root / "Versions"
         self.settings_xml = self.roblox_root / "GlobalBasicSettings_13.xml"
         self.base_dir = app_dir()
@@ -290,9 +786,12 @@ class RobloxCore:
         self.backup_dir = self.data_dir / "backups"
         self.mods_dir = self.backup_dir / "mods"
         self.icons_dir = self.data_dir / "icons"
+        self.avatars_dir = self.data_dir / "avatars"
         self.config_file = self.data_dir / "config.json"
-        for p in (self.data_dir, self.backup_dir, self.mods_dir, self.icons_dir):
+        for p in (self.data_dir, self.backup_dir, self.mods_dir, self.icons_dir, self.avatars_dir):
             p.mkdir(parents=True, exist_ok=True)
+        self.migration_note = migrate_legacy_data(self.data_dir)
+        self.hidden_ok = hide_folder(self.data_dir)
 
     def get_latest_version_dir(self) -> Optional[Path]:
         if not self.versions_dir.exists():
@@ -356,7 +855,8 @@ class RobloxCore:
         bak = self._mod_backup(category, filename)
         if not bak.exists():
             return False
-        base = {"sounds": self.sounds_dir(), "fonts": self.fonts_dir(), "cursors": self.cursors_dir()}[category]
+        base = {"sounds": self.sounds_dir(), "fonts": self.fonts_dir(),
+                "cursors": self.cursors_dir()}[category]
         if not base:
             return False
         base.mkdir(parents=True, exist_ok=True)
@@ -386,7 +886,8 @@ class RobloxCore:
             self.roblox_root.mkdir(parents=True, exist_ok=True)
             self.settings_xml.write_text(self.DEFAULT_XML, encoding="utf-8")
             return True
-        except Exception:
+        except OSError as err:
+            print(f"[XML] создание файла: {err}")
             return False
 
     @staticmethod
@@ -406,12 +907,13 @@ class RobloxCore:
             bak = self.backup_dir / self.settings_xml.name
             if not bak.exists():
                 shutil.copy2(self.settings_xml, bak)
-        except Exception:
-            pass
+        except OSError as err:
+            print(f"[Бэкап настроек] {err}")
         try:
             try:
                 tree = ET.parse(self.settings_xml)
-            except ET.ParseError:
+            except ET.ParseError as err:
+                print(f"[XML] файл повреждён, пересоздаю: {err}")
                 self.settings_xml.write_text(self.DEFAULT_XML, encoding="utf-8")
                 tree = ET.parse(self.settings_xml)
             root = tree.getroot()
@@ -432,9 +934,9 @@ class RobloxCore:
             if not quiet:
                 messagebox.showerror("Ошибка доступа", "Закройте Roblox перед применением настроек!")
             return False
-        except Exception as e:
+        except (OSError, ET.ParseError) as err:
             if not quiet:
-                messagebox.showerror("Ошибка XML", f"Не удалось изменить настройки:\n{e}")
+                messagebox.showerror("Ошибка XML", f"Не удалось изменить настройки:\n{err}")
             return False
 
     def restore_backup(self):
@@ -444,7 +946,8 @@ class RobloxCore:
         try:
             shutil.copy2(bak, self.settings_xml)
             return True
-        except Exception:
+        except OSError as err:
+            print(f"[Восстановление] {err}")
             return False
 
     def apply_fast_flags(self, s, quiet=False):
@@ -459,7 +962,8 @@ class RobloxCore:
             if cs_file.exists():
                 try:
                     flags = json.loads(cs_file.read_text(encoding="utf-8"))
-                except Exception:
+                except (json.JSONDecodeError, OSError) as err:
+                    print(f"[FastFlags] старый файл не читается: {err}")
                     flags = {}
             for k in self.MANAGED_FLAGS:
                 flags.pop(k, None)
@@ -475,9 +979,9 @@ class RobloxCore:
                     flags[k] = (k == pref)
             cs_file.write_text(json.dumps(flags, indent=4), encoding="utf-8")
             return True
-        except Exception as e:
+        except OSError as err:
             if not quiet:
-                messagebox.showerror("FastFlags", f"Не удалось записать флаги:\n{e}")
+                messagebox.showerror("FastFlags", f"Не удалось записать флаги:\n{err}")
             return False
 
     def launch_menu(self):
@@ -485,54 +989,195 @@ class RobloxCore:
         if not ver:
             messagebox.showerror("Ошибка", "Клиент Roblox не найден на ПК!")
             return False
-        subprocess.Popen([str(ver / "RobloxPlayerBeta.exe")])
+        subprocess.Popen([str(ver / "RobloxPlayerBeta.exe")],
+                         creationflags=CREATE_NO_WINDOW if sys.platform == "win32" else 0)
         return True
 
-    def launch_place(self, place_id):
-        webbrowser.open(f"roblox://placeId={place_id}")
+    def launch_place(self, place_id, link_code=None):
+        if link_code:
+            webbrowser.open(f"roblox://placeId={place_id}&linkCode={link_code}")
+        else:
+            webbrowser.open(f"roblox://placeId={place_id}")
         return True
+
+    def launch_server(self, place_id, job_id):
+        webbrowser.open(f"roblox://experiences/start?placeId={place_id}&gameInstanceId={job_id}")
+        return True
+
+    @staticmethod
+    def parse_link(text):
+        text = (text or "").strip()
+        code = None
+        m = re.search(r"(?:privateServerLinkCode|linkCode)=([A-Za-z0-9_\-]+)", text, re.IGNORECASE)
+        if m:
+            code = m.group(1)
+        pid = None
+        m = re.search(r"games/(\d+)", text) or re.search(r"placeId=(\d+)", text, re.IGNORECASE)
+        if m:
+            pid = m.group(1)
+        elif text.isdigit():
+            pid = text
+        else:
+            m2 = re.search(r"\d{4,}", text)
+            pid = m2.group(0) if m2 else None
+        return pid, code
 
     @staticmethod
     def parse_place_id(text):
-        text = (text or "").strip()
-        m = re.search(r"games/(\d+)", text) or re.search(r"placeId=(\d+)", text)
-        if m:
-            return m.group(1)
-        if text.isdigit():
-            return text
-        m = re.search(r"\d{4,}", text)
-        return m.group(0) if m else None
+        return RobloxCore.parse_link(text)[0]
 
-    @staticmethod
-    def fetch_remote(place_id):
-        out = {"name": None, "icon": None}
-        hdr = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-        try:
-            req = urllib.request.Request(
-                f"https://apis.roblox.com/universes/v1/places/{place_id}/universe", headers=hdr)
-            uni = json.loads(urllib.request.urlopen(req, timeout=6).read().decode()).get("universeId")
-            if not uni:
-                return out
+    def _headers(self, cookie=None):
+        h = dict(self.UA)
+        h["Accept"] = "application/json"
+        h["Referer"] = "https://www.roblox.com/"
+        if cookie:
+            h["Cookie"] = f".ROBLOSECURITY={cookie}"
+        return h
+
+    def api_request(self, url, cookie=None, payload=None):
+        headers = self._headers(cookie)
+        data = None
+        if payload is not None:
+            data = json.dumps(payload).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        for attempt in (1, 2):
+            req = urllib.request.Request(url, data=data, headers=headers)
             try:
-                req = urllib.request.Request(f"https://games.roblox.com/v1/games?universeIds={uni}", headers=hdr)
-                data = json.loads(urllib.request.urlopen(req, timeout=6).read().decode()).get("data", [])
-                if data:
-                    out["name"] = data[0].get("name")
-            except Exception:
-                pass
-            try:
-                req = urllib.request.Request(
-                    f"https://thumbnails.roblox.com/v1/games/icons?universeIds={uni}"
-                    f"&returnPolicy=PlaceHolder&size=150x150&format=Png&isCircular=false", headers=hdr)
-                data = json.loads(urllib.request.urlopen(req, timeout=6).read().decode()).get("data", [])
-                url = data[0].get("imageUrl") if data else None
-                if url:
-                    out["icon"] = urllib.request.urlopen(urllib.request.Request(url, headers=hdr), timeout=8).read()
-            except Exception:
-                pass
-        except Exception:
-            pass
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    raw = resp.read().decode("utf-8", errors="ignore")
+                return json.loads(raw) if raw.strip() else {}
+            except urllib.error.HTTPError as err:
+                token = err.headers.get("x-csrf-token") if err.headers else None
+                if err.code == 403 and token and attempt == 1:
+                    headers["x-csrf-token"] = token
+                    continue
+                body = ""
+                try:
+                    body = err.read().decode("utf-8", errors="ignore")[:200]
+                except OSError as read_err:
+                    print(f"[API] тело ответа не прочитано: {read_err}")
+                if err.code == 401:
+                    raise ApiError("Roblox не принял вход (401). Войдите заново в браузере.") from err
+                raise ApiError(f"HTTP {err.code}: {body or err.reason}") from err
+            except (urllib.error.URLError, OSError) as err:
+                raise ApiError(f"Нет связи с Roblox: {err}") from err
+            except json.JSONDecodeError as err:
+                raise ApiError(f"Некорректный ответ API: {err}") from err
+        raise ApiError("Запрос отклонён (CSRF-токен не принят)")
+
+    def download(self, url, timeout=10):
+        req = urllib.request.Request(url, headers=self.UA)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read()
+
+    def whoami(self, cookie):
+        data = self.api_request("https://users.roblox.com/v1/users/authenticated", cookie)
+        uid = data.get("id")
+        if not uid:
+            raise ApiError("Roblox не вернул данные аккаунта — войдите заново")
+        return {"id": str(uid), "name": data.get("name") or "", "display": data.get("displayName") or ""}
+
+    def fetch_friends(self, user_id, cookie):
+        data = self.api_request(f"https://friends.roblox.com/v1/users/{user_id}/friends", cookie)
+        out = []
+        for f in data.get("data", []):
+            fid = f.get("id")
+            if not fid:
+                continue
+            out.append({"id": str(fid), "name": f.get("name") or "",
+                        "display": f.get("displayName") or f.get("name") or str(fid)})
         return out
+
+    def fetch_presence(self, ids, cookie):
+        out = {}
+        for i in range(0, len(ids), 50):
+            chunk = [int(x) for x in ids[i:i + 50]]
+            data = self.api_request("https://presence.roblox.com/v1/presence/users", cookie,
+                                    {"userIds": chunk})
+            for p in data.get("userPresences", []):
+                place = p.get("rootPlaceId") or p.get("placeId")
+                out[str(p.get("userId"))] = {
+                    "type": int(p.get("userPresenceType") or 0),
+                    "location": p.get("lastLocation") or "",
+                    "place": str(place) if place else None,
+                    "job": p.get("gameId") or None,
+                    "universe": str(p.get("universeId")) if p.get("universeId") else None,
+                    "last_online": p.get("lastOnline") or "",
+                }
+        return out
+
+    def fetch_avatar_urls(self, ids):
+        out = {}
+        for i in range(0, len(ids), 100):
+            chunk = ",".join(ids[i:i + 100])
+            url = ("https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds=" + chunk +
+                   "&size=150x150&format=Png&isCircular=false")
+            data = self.api_request(url)
+            for d in data.get("data", []):
+                if d.get("imageUrl") and d.get("targetId"):
+                    out[str(d["targetId"])] = d["imageUrl"]
+        return out
+
+    def fetch_remote(self, place_id):
+        out = {"name": None, "icon": None}
+        try:
+            data = self.api_request(f"https://apis.roblox.com/universes/v1/places/{place_id}/universe")
+            uni = data.get("universeId")
+        except ApiError as err:
+            print(f"[API] universe {place_id}: {err}")
+            return out
+        if not uni:
+            return out
+        try:
+            data = self.api_request(f"https://games.roblox.com/v1/games?universeIds={uni}")
+            rows = data.get("data", [])
+            if rows:
+                out["name"] = rows[0].get("name")
+        except ApiError as err:
+            print(f"[API] name {place_id}: {err}")
+        try:
+            data = self.api_request(
+                f"https://thumbnails.roblox.com/v1/games/icons?universeIds={uni}"
+                f"&returnPolicy=PlaceHolder&size=150x150&format=Png&isCircular=false")
+            rows = data.get("data", [])
+            url = rows[0].get("imageUrl") if rows else None
+            if url:
+                out["icon"] = self.download(url)
+        except (ApiError, OSError) as err:
+            print(f"[API] icon {place_id}: {err}")
+        return out
+
+    def fetch_servers(self, place_id, pages=3):
+        servers, cursor, err = [], None, None
+        seen = set()
+        for _ in range(max(1, min(10, int(pages)))):
+            url = (f"https://games.roblox.com/v1/games/{place_id}/servers/Public"
+                   f"?sortOrder=Asc&limit=100&excludeFullGames=false")
+            if cursor:
+                url += f"&cursor={cursor}"
+            try:
+                data = self.api_request(url)
+            except ApiError as e:
+                err = str(e)
+                break
+            for s in data.get("data", []):
+                jid = s.get("id")
+                if not jid or jid in seen:
+                    continue
+                seen.add(jid)
+                servers.append({
+                    "id": jid,
+                    "playing": int(s.get("playing") or 0),
+                    "max": int(s.get("maxPlayers") or 0),
+                    "ping": int(s.get("ping") or 0),
+                    "fps": round(float(s.get("fps") or 0), 1),
+                    "location": s.get("location") or s.get("region") or "",
+                })
+            cursor = data.get("nextPageCursor")
+            if not cursor:
+                break
+            time.sleep(0.35)
+        return servers, err
 
 # =================================================================
 # ПРИЛОЖЕНИЕ
@@ -551,6 +1196,10 @@ LAUNCHER_CURSORS = {
     "Круг": "circle", "Точка": "dot", "Плюс": "plus", "Мишень": "target",
 }
 
+SRV_MODES = ["Минимальный пинг", "Минимум игроков", "Комбинированный"]
+FRIEND_FILTERS = ["В игре", "В сети", "Все", "Не в сети"]
+
+
 class LauncherApp(ctk.CTk):
     def __init__(self):
         super().__init__()
@@ -560,17 +1209,37 @@ class LauncherApp(ctk.CTk):
             "show_fps": False, "postfx_off": False, "rendering": "Авто",
             "accent": "Синий", "apply_on_launch": True, "close_after": False,
             "ui_font": "Segoe UI", "ui_scale": 1.0, "launcher_cursor": "Стандартный",
+            "srv_mode": "Комбинированный", "srv_weight": 50, "srv_max_ping": 200,
+            "srv_min_free": 1, "srv_pages": 3, "srv_hide_full": True,
+            "srv_min_players": 0, "srv_auto": False, "srv_place": "",
+            "rbx_cookie": "", "rbx_user_id": "", "rbx_user_name": "", "rbx_user_display": "",
+            "friends_auto": True, "friends_filter": "В игре", "browser": "Авто",
         }
         self.mods = {"font": None, "cursor": None, "sounds": {}, "version": None}
         self.games = [dict(g) for g in SEED_GAMES]
         self.profiles = []
         self.history = []
+        self.playtime = {}
+        self.friends = []
         self.load_config()
         self.accent = ACCENTS.get(self.settings["accent"], ACCENTS["Синий"])
         self.icons = {}
+        self.friend_avatars = {}
         self.card_buttons = {}
         self.cursor_buttons = {}
         self.sound_status = {}
+        self.srv_results = []
+        self.srv_raw = []
+        self.srv_pid = None
+        self._srv_scanning = False
+        self._srv_auto_after = None
+        self._friends_busy = False
+        self._friends_after = None
+        self._friends_search = ""
+        self._grab_busy = False
+        self._grab_job = None
+        self._grab_deadline = 0.0
+        self._manual_open = False
         self._banner_after = None
         self._grid_after = None
         self._toast_after = None
@@ -582,10 +1251,14 @@ class LauncherApp(ctk.CTk):
         self._accent_sliders = []
         self._accent_switches = []
         self._accent_buttons = []
+        self._session = None
+        self._poll_job = None
+        self._clock_job = None
+        self._closing = False
 
         self.title("RBX Launcher — custom bootstrapper")
-        self.geometry("1120x760")
-        self.minsize(1000, 680)
+        self.geometry("1160x790")
+        self.minsize(1020, 680)
         self.configure(fg_color=BG)
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("blue")
@@ -597,40 +1270,57 @@ class LauncherApp(ctk.CTk):
         self.build_sidebar()
         self.build_pages()
         self.build_toast()
+        self.install_entry_editing()
         self.apply_ui_font()
         self.apply_launcher_cursor()
         self.show_page("play")
         self.load_icons()
+        self.load_friend_avatars()
         self.after(150, self.regen_banner)
         self.after(200, self.rebuild_games)
         self.check_status()
         self.after(600, self.check_mods_version)
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.tick_clock()
+        if self.core.migration_note:
+            self.after(900, lambda: self.toast(self.core.migration_note, "ok"))
+        if not self.core.hidden_ok:
+            print("[Данные] папка создана, но атрибут «скрытый» установить не удалось")
+        if self.settings.get("rbx_cookie"):
+            self.after(1200, lambda: self.refresh_friends(silent=True))
 
     # ---------------- конфигурация ----------------
     def load_config(self):
+        if not self.core.config_file.exists():
+            return
         try:
-            if self.core.config_file.exists():
-                data = json.loads(self.core.config_file.read_text(encoding="utf-8"))
-                self.settings.update(data.get("settings", {}))
-                if isinstance(data.get("games"), list) and data["games"]:
-                    self.games = [g for g in data["games"] if g.get("id")]
-                self.profiles = data.get("profiles", [])
-                self.history = data.get("history", [])
-                if isinstance(data.get("mods"), dict):
-                    self.mods.update(data["mods"])
-                    if not isinstance(self.mods.get("sounds"), dict):
-                        self.mods["sounds"] = {}
-        except Exception:
-            pass
+            data = json.loads(self.core.config_file.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError) as err:
+            print(f"[Конфиг] не читается, значения по умолчанию: {err}")
+            return
+        self.settings.update(data.get("settings", {}))
+        if isinstance(data.get("games"), list) and data["games"]:
+            self.games = [g for g in data["games"] if g.get("id")]
+        self.profiles = data.get("profiles", [])
+        self.history = data.get("history", [])
+        if isinstance(data.get("playtime"), dict):
+            self.playtime = {str(k): int(v) for k, v in data["playtime"].items()}
+        if isinstance(data.get("friends_cache"), list):
+            self.friends = [f for f in data["friends_cache"] if f.get("id")]
+        if isinstance(data.get("mods"), dict):
+            self.mods.update(data["mods"])
+            if not isinstance(self.mods.get("sounds"), dict):
+                self.mods["sounds"] = {}
 
     def save_config(self):
         try:
             self.core.config_file.write_text(json.dumps(
                 {"settings": self.settings, "games": self.games, "profiles": self.profiles,
-                 "history": self.history, "mods": self.mods},
+                 "history": self.history, "mods": self.mods, "playtime": self.playtime,
+                 "friends_cache": self.friends},
                 indent=4, ensure_ascii=False), encoding="utf-8")
-        except Exception:
-            pass
+        except OSError as err:
+            print(f"[Конфиг] не удалось сохранить: {err}")
 
     # ---------------- сайдбар ----------------
     def build_sidebar(self):
@@ -651,11 +1341,11 @@ class LauncherApp(ctk.CTk):
         ctk.CTkFrame(self.sidebar, height=1, fg_color=BORDER).pack(fill="x", padx=16, pady=(0, 12))
 
         self.nav = {}
-        items = [("play", "▶   Играть"), ("sound", "🔊   Звук игры"), ("font", "Aa   Шрифт"),
-                 ("cursor", "➤   Курсор"), ("flags", "⚡   FastFlags"),
-                 ("settings", "⚙   Настройки"), ("about", "ℹ   О программе")]
+        items = [("play", "▶   Играть"), ("servers", "🌐   Серверы"), ("friends", "👥   Друзья"),
+                 ("sound", "🔊   Звук игры"), ("font", "Aa   Шрифт"), ("cursor", "➤   Курсор"),
+                 ("flags", "⚡   FastFlags"), ("settings", "⚙   Настройки"), ("about", "ℹ   О программе")]
         for key, label in items:
-            b = ctk.CTkButton(self.sidebar, text=label, anchor="w", height=40, corner_radius=10,
+            b = ctk.CTkButton(self.sidebar, text=label, anchor="w", height=36, corner_radius=10,
                               font=F(13, "bold"), fg_color="transparent", hover_color=CARD2,
                               text_color=MUTED, command=lambda k=key: self.show_page(k))
             b.pack(fill="x", padx=12, pady=2)
@@ -663,8 +1353,8 @@ class LauncherApp(ctk.CTk):
 
         foot = ctk.CTkFrame(self.sidebar, fg_color="transparent")
         foot.pack(side="bottom", fill="x", padx=16, pady=14)
-        ctk.CTkLabel(foot, text="v3.1 • иконка встроена", font=F(10), text_color=MUTED).pack(anchor="w")
-        ctk.CTkLabel(foot, text="моды звуков/шрифта/курсора\nс бэкапом и восстановлением",
+        ctk.CTkLabel(foot, text="v3.7 • вход из браузера", font=F(10), text_color=MUTED).pack(anchor="w")
+        ctk.CTkLabel(foot, text="без внешних библиотек\nданные скрыты в папке Roblox",
                      font=F(9), text_color=MUTED, justify="left").pack(anchor="w", pady=(4, 0))
 
     def show_page(self, key):
@@ -677,6 +1367,7 @@ class LauncherApp(ctk.CTk):
                 b.configure(fg_color=mix(self.accent, BG, 0.82), text_color=TEXT)
             else:
                 b.configure(fg_color="transparent", text_color=MUTED)
+        self.update_friends_badge()
         if key == "sound":
             self.refresh_sound_rows()
         elif key == "font":
@@ -685,18 +1376,27 @@ class LauncherApp(ctk.CTk):
             self.refresh_cursor_status()
         elif key == "about":
             self.refresh_history()
+            self.refresh_stats()
+        elif key == "servers":
+            self.refresh_srv_game_list()
+            self.schedule_auto()
+        elif key == "friends":
+            self.refresh_friends_view()
+            self.schedule_friends_auto()
         elif key == "play":
             self.refresh_recent()
             self.after(60, self.regen_banner)
 
-    # ---------------- каркас страниц ----------------
+    # ---------------- каркас ----------------
     def build_pages(self):
         wrap = ctk.CTkFrame(self, fg_color=BG, corner_radius=0)
         wrap.grid(row=0, column=1, sticky="nsew")
         self.page_frames = {}
-        for key in ("play", "sound", "font", "cursor", "flags", "settings", "about"):
+        for key in ("play", "servers", "friends", "sound", "font", "cursor", "flags", "settings", "about"):
             self.page_frames[key] = ctk.CTkFrame(wrap, fg_color=BG, corner_radius=0)
         self.build_play(self.page_frames["play"])
+        self.build_servers(self.page_frames["servers"])
+        self.build_friends(self.page_frames["friends"])
         self.build_sound(self.page_frames["sound"])
         self.build_font(self.page_frames["font"])
         self.build_cursor(self.page_frames["cursor"])
@@ -734,10 +1434,14 @@ class LauncherApp(ctk.CTk):
         inner = ctk.CTkFrame(bar, fg_color="transparent")
         inner.pack(fill="both", expand=True, padx=20, pady=16)
         self.entry_place = ctk.CTkEntry(inner, height=48, corner_radius=12, font=F(13),
-                                        placeholder_text="Place ID или ссылка на игру…",
+                                        placeholder_text="Place ID, ссылка на игру или VIP-ссылка приватного сервера…",
                                         fg_color=CARD2, border_color=BORDER, text_color=TEXT)
         self.entry_place.pack(side="left", fill="x", expand=True)
         self.entry_place.bind("<Return>", lambda e: self.on_play())
+        self.btn_paste = ctk.CTkButton(inner, text="📋", width=48, height=48, corner_radius=12,
+                                       font=F(16), fg_color=CARD2, hover_color=BORDER,
+                                       text_color=TEXT, command=self.paste_place_from_clipboard)
+        self.btn_paste.pack(side="left", padx=(8, 0))
         self.btn_add = self.acc_btn(inner, text="＋ В библиотеку", width=140, height=48,
                                     corner_radius=12, font=F(13, "bold"), command=self.on_add)
         self.btn_add.pack(side="left", padx=(10, 0))
@@ -757,7 +1461,7 @@ class LauncherApp(ctk.CTk):
         self.banner_img_label.place(x=0, y=0)
         ctk.CTkLabel(self.banner, text="ROBLOX LAUNCHER", font=F(27, "bold"),
                      text_color="#FFFFFF").place(x=26, y=32)
-        ctk.CTkLabel(self.banner, text="Графика, звук, шрифт, курсор и мгновенный запуск любимых игр",
+        ctk.CTkLabel(self.banner, text="Вход из браузера, друзья в игре, серверы, VIP-ссылки и учёт времени",
                      font=F(13), text_color="#D9E2F5").place(x=26, y=76)
         ctk.CTkLabel(self.banner, text="CUSTOM BOOTSTRAPPER", font=F(10, "bold"),
                      text_color="#FFFFFF").place(relx=1.0, x=-20, y=16, anchor="ne")
@@ -768,9 +1472,16 @@ class LauncherApp(ctk.CTk):
         self.status_chip = ctk.CTkLabel(row, text="●  Поиск клиента…", font=F(12, "bold"),
                                         text_color=MUTED, fg_color=CARD, corner_radius=10, height=30)
         self.status_chip.pack(side="left", ipadx=12)
+        self.friends_chip = ctk.CTkLabel(row, text="👥 Друзья: —", font=F(12, "bold"),
+                                         text_color=MUTED, fg_color=CARD, corner_radius=10, height=30)
+        self.friends_chip.pack(side="left", padx=(8, 0), ipadx=12)
         ctk.CTkButton(row, text="Обновить", width=90, height=30, corner_radius=10, font=F(12),
                       fg_color=CARD2, hover_color=BORDER, text_color=TEXT,
                       command=self.check_status).pack(side="right")
+        self.btn_kill = ctk.CTkButton(row, text="✕ Закрыть Roblox", width=142, height=30, corner_radius=10,
+                                      font=F(12, "bold"), fg_color=CARD2, hover_color=RED,
+                                      text_color=TEXT, command=self.on_kill_roblox)
+        self.btn_kill.pack(side="right", padx=(0, 8))
 
         q = self.card(p, "БЫСТРЫЕ НАСТРОЙКИ")
         qi = ctk.CTkFrame(q, fg_color="transparent")
@@ -805,6 +1516,14 @@ class LauncherApp(ctk.CTk):
                           border_width=1, border_color=BORDER,
                           command=lambda g=gfx, f=fps, po=post: self.apply_preset(g, f, po)
                           ).pack(side="left", padx=(10, 0))
+        ctk.CTkButton(pr, text="🌐 Подобрать сервер", height=32, corner_radius=10, font=F(12, "bold"),
+                      fg_color=CARD, hover_color=CARD2, text_color=TEXT, border_width=1,
+                      border_color=self.accent,
+                      command=lambda: self.open_servers_for()).pack(side="left", padx=(10, 0))
+        ctk.CTkButton(pr, text="👥 Кто в игре", height=32, corner_radius=10, font=F(12, "bold"),
+                      fg_color=CARD, hover_color=CARD2, text_color=TEXT, border_width=1,
+                      border_color=self.accent,
+                      command=lambda: self.show_page("friends")).pack(side="left", padx=(10, 0))
 
         hr = ctk.CTkFrame(p, fg_color="transparent")
         hr.pack(fill="x", padx=24, pady=(6, 10))
@@ -816,7 +1535,8 @@ class LauncherApp(ctk.CTk):
                                          border_color=BORDER, text_color=TEXT)
         self.entry_search.pack(side="right")
         self.entry_search.bind("<KeyRelease>", lambda e: self.on_search())
-        ctk.CTkLabel(p, text="Клик по карточке — игра запускается сразу. ✕ удаляет (с кнопкой «Вернуть»).",
+        ctk.CTkLabel(p, text="Клик по карточке — запуск (VIP-код подставится сам). ⏱ — наигранное время, "
+                             "🌐 — подбор сервера, ✕ — удалить.",
                      font=F(11), text_color=MUTED).pack(anchor="w", padx=26, pady=(0, 10))
         self.games_grid = ctk.CTkFrame(p, fg_color="transparent")
         self.games_grid.pack(fill="x", padx=24, pady=(0, 18))
@@ -825,6 +1545,867 @@ class LauncherApp(ctk.CTk):
         ctk.CTkLabel(p, text="Недавние запуски", font=F(14, "bold"), text_color=TEXT).pack(anchor="w", padx=26, pady=(0, 8))
         self.recent_frame = ctk.CTkFrame(p, fg_color="transparent")
         self.recent_frame.pack(fill="x", padx=24, pady=(0, 24))
+
+    # ---------------- СЕРВЕРЫ ----------------
+    def build_servers(self, container):
+        p = self.scroll(container)
+        self.page_head(p, "Серверы", "Поиск публичного сервера: меньше пинг, меньше игроков или оба условия сразу.")
+
+        c0 = self.card(p, "ИГРА")
+        r0 = ctk.CTkFrame(c0, fg_color="transparent")
+        r0.pack(fill="x", padx=18, pady=(12, 16))
+        self.opt_srv_game = ctk.CTkOptionMenu(r0, values=["Свой ID"], width=220, height=38,
+                                              corner_radius=10, font=F(12), fg_color=CARD2,
+                                              button_color=BORDER, button_hover_color=self.accent,
+                                              dropdown_fg_color=CARD2, dropdown_hover_color=BORDER,
+                                              text_color=TEXT, command=self.on_srv_game_pick)
+        self.opt_srv_game.pack(side="left")
+        self.entry_srv_place = ctk.CTkEntry(r0, width=160, height=38, corner_radius=10, font=F(13),
+                                            placeholder_text="Place ID", fg_color=CARD2,
+                                            border_color=BORDER, text_color=TEXT)
+        self.entry_srv_place.pack(side="left", padx=(10, 0))
+        if self.settings.get("srv_place"):
+            self.entry_srv_place.insert(0, str(self.settings["srv_place"]))
+        self.entry_srv_place.bind("<Return>", lambda e: self.start_server_scan())
+        ctk.CTkButton(r0, text="📋", width=42, height=38, corner_radius=10, font=F(15),
+                      fg_color=CARD2, hover_color=BORDER, text_color=TEXT,
+                      command=self.paste_server_place).pack(side="left", padx=(6, 0))
+        self.btn_scan = self.acc_btn(r0, text="🔎 Найти серверы", width=150, height=38,
+                                     corner_radius=10, font=F(13, "bold"), command=self.start_server_scan)
+        self.btn_scan.pack(side="left", padx=(10, 0))
+        ctk.CTkButton(r0, text="▶ Зайти в лучший", width=150, height=38, corner_radius=10,
+                      font=F(13, "bold"), fg_color=GREEN, hover_color=GREEN_H,
+                      command=self.join_best_server).pack(side="left", padx=(10, 0))
+
+        c1 = self.card(p, "РЕЖИМ ПОДБОРА")
+        r1 = ctk.CTkFrame(c1, fg_color="transparent")
+        r1.pack(fill="x", padx=18, pady=(12, 8))
+        ctk.CTkLabel(r1, text="Что важнее:", font=F(13), text_color=TEXT).pack(side="left")
+        self.opt_srv_mode = ctk.CTkOptionMenu(r1, values=SRV_MODES, width=210, height=36,
+                                              corner_radius=10, font=F(12), fg_color=CARD2,
+                                              button_color=BORDER, button_hover_color=self.accent,
+                                              dropdown_fg_color=CARD2, dropdown_hover_color=BORDER,
+                                              text_color=TEXT, command=self.on_srv_mode)
+        self.opt_srv_mode.set(self.settings["srv_mode"])
+        self.opt_srv_mode.pack(side="left", padx=(10, 0))
+        ctk.CTkLabel(r1, text="Страниц сканировать:", font=F(12), text_color=MUTED).pack(side="left", padx=(20, 0))
+        self.opt_srv_pages = ctk.CTkOptionMenu(r1, values=["1", "2", "3", "5", "8"], width=80, height=36,
+                                               corner_radius=10, font=F(12), fg_color=CARD2,
+                                               button_color=BORDER, button_hover_color=self.accent,
+                                               dropdown_fg_color=CARD2, dropdown_hover_color=BORDER,
+                                               text_color=TEXT, command=self.on_srv_pages)
+        self.opt_srv_pages.set(str(self.settings["srv_pages"]))
+        self.opt_srv_pages.pack(side="left", padx=(8, 0))
+
+        wr = ctk.CTkFrame(c1, fg_color="transparent")
+        wr.pack(fill="x", padx=18, pady=(0, 10))
+        self.lbl_weight = ctk.CTkLabel(wr, text="", font=F(12), text_color=TEXT)
+        self.lbl_weight.pack(anchor="w")
+        self.slider_weight = ctk.CTkSlider(wr, from_=0, to=100, number_of_steps=20, height=18,
+                                           progress_color=self.accent, button_color=self.accent,
+                                           button_hover_color=mix(self.accent, "#FFFFFF", 0.25),
+                                           fg_color=CARD2, command=self.on_srv_weight)
+        self.slider_weight.set(self.settings["srv_weight"])
+        self.slider_weight.pack(fill="x", pady=(6, 0))
+        self._accent_sliders.append(self.slider_weight)
+        self.update_weight_label()
+
+        fr = ctk.CTkFrame(c1, fg_color="transparent")
+        fr.pack(fill="x", padx=18, pady=(0, 8))
+        ctk.CTkLabel(fr, text="Пинг не выше:", font=F(12), text_color=TEXT).pack(side="left")
+        self.entry_max_ping = ctk.CTkEntry(fr, width=70, height=32, corner_radius=8, font=F(12),
+                                           fg_color=CARD2, border_color=BORDER, text_color=TEXT)
+        self.entry_max_ping.insert(0, str(self.settings["srv_max_ping"]))
+        self.entry_max_ping.pack(side="left", padx=(8, 0))
+        ctk.CTkLabel(fr, text="мс   Свободных мест ≥", font=F(12), text_color=TEXT).pack(side="left", padx=(14, 0))
+        self.entry_min_free = ctk.CTkEntry(fr, width=60, height=32, corner_radius=8, font=F(12),
+                                           fg_color=CARD2, border_color=BORDER, text_color=TEXT)
+        self.entry_min_free.insert(0, str(self.settings["srv_min_free"]))
+        self.entry_min_free.pack(side="left", padx=(8, 0))
+        ctk.CTkLabel(fr, text="   Игроков минимум:", font=F(12), text_color=TEXT).pack(side="left", padx=(14, 0))
+        self.entry_min_players = ctk.CTkEntry(fr, width=60, height=32, corner_radius=8, font=F(12),
+                                              fg_color=CARD2, border_color=BORDER, text_color=TEXT)
+        self.entry_min_players.insert(0, str(self.settings["srv_min_players"]))
+        self.entry_min_players.pack(side="left", padx=(8, 0))
+
+        sr = ctk.CTkFrame(c1, fg_color="transparent")
+        sr.pack(fill="x", padx=18, pady=(0, 16))
+        self.var_hide_full = BooleanVar(value=self.settings["srv_hide_full"])
+        swf = ctk.CTkSwitch(sr, text="Скрывать полные серверы", font=F(12), text_color=TEXT,
+                            variable=self.var_hide_full, progress_color=self.accent, fg_color=CARD2,
+                            command=lambda: self.set_srv("srv_hide_full", self.var_hide_full.get()))
+        swf.pack(side="left")
+        self._accent_switches.append(swf)
+        self.var_srv_auto = BooleanVar(value=self.settings["srv_auto"])
+        swa = ctk.CTkSwitch(sr, text="Автообновление каждые 30 с", font=F(12), text_color=TEXT,
+                            variable=self.var_srv_auto, progress_color=self.accent, fg_color=CARD2,
+                            command=self.on_srv_auto)
+        swa.pack(side="left", padx=(24, 0))
+        self._accent_switches.append(swa)
+
+        self.lbl_srv_status = ctk.CTkLabel(p, text="Нажмите «Найти серверы», чтобы получить список.",
+                                           font=F(12), text_color=MUTED)
+        self.lbl_srv_status.pack(anchor="w", padx=26, pady=(0, 10))
+
+        c2 = self.card(p, "РЕЗУЛЬТАТЫ")
+        head = ctk.CTkFrame(c2, fg_color="transparent")
+        head.pack(fill="x", padx=18, pady=(10, 4))
+        widths = [36, 78, 92, 104, 56, 152, 190]
+        titles = ["#", "Пинг", "Игроки", "Заполн.", "FPS", "Связь / регион", "Действие"]
+        for i, (w, t) in enumerate(zip(widths, titles)):
+            head.grid_columnconfigure(i, minsize=w)
+            ctk.CTkLabel(head, text=t, font=F(11, "bold"), text_color=MUTED,
+                         anchor="w").grid(row=0, column=i, sticky="w", padx=(0, 6))
+        ctk.CTkFrame(c2, height=1, fg_color=BORDER).pack(fill="x", padx=18)
+        self.srv_rows = ctk.CTkFrame(c2, fg_color="transparent")
+        self.srv_rows.pack(fill="x", padx=18, pady=(6, 12))
+        for i, w in enumerate(widths):
+            self.srv_rows.grid_columnconfigure(i, minsize=w)
+        ctk.CTkLabel(c2, text="Пинг берётся из официального API Roblox. Точную геолокацию сервера API не отдаёт, "
+                              "поэтому регион — оценка по задержке. Приватные (VIP) серверы в этом списке "
+                              "не показываются: вставьте VIP-ссылку на вкладке «Играть».",
+                     font=F(10), text_color=MUTED, wraplength=700, justify="left").pack(anchor="w", padx=18, pady=(0, 14))
+
+    def refresh_srv_game_list(self):
+        names = [f"{g.get('name') or g['id']}" for g in self.games]
+        values = names + ["Свой ID"] if names else ["Свой ID"]
+        self.opt_srv_game.configure(values=values)
+        cur = self.entry_srv_place.get().strip()
+        match = next((g for g in self.games if g["id"] == cur), None)
+        self.opt_srv_game.set(match.get("name") if match else (values[0] if not cur else "Свой ID"))
+        if not cur and self.games:
+            self.entry_srv_place.delete(0, "end")
+            self.entry_srv_place.insert(0, self.games[0]["id"])
+
+    def on_srv_game_pick(self, value):
+        g = next((x for x in self.games if (x.get("name") or x["id"]) == value), None)
+        if g:
+            self.entry_srv_place.delete(0, "end")
+            self.entry_srv_place.insert(0, g["id"])
+            self.start_server_scan()
+
+    def on_srv_mode(self, value):
+        self.settings["srv_mode"] = value
+        self.save_config()
+        self.update_weight_label()
+        self.render_servers()
+
+    def on_srv_pages(self, value):
+        self.settings["srv_pages"] = int(value)
+        self.save_config()
+
+    def on_srv_weight(self, v):
+        self.settings["srv_weight"] = int(v)
+        self.save_config()
+        self.update_weight_label()
+        self.render_servers()
+
+    def update_weight_label(self):
+        w = int(self.settings["srv_weight"])
+        combined = self.settings["srv_mode"] == "Комбинированный"
+        self.lbl_weight.configure(text=f"Приоритет: пинг {w}%  /  игроки {100 - w}%",
+                                  text_color=TEXT if combined else MUTED)
+        self.slider_weight.configure(state="normal" if combined else "disabled")
+
+    def set_srv(self, key, value):
+        self.settings[key] = value
+        self.save_config()
+        self.render_servers()
+
+    def on_srv_auto(self):
+        self.settings["srv_auto"] = self.var_srv_auto.get()
+        self.save_config()
+        self.schedule_auto()
+        self.toast("Автообновление включено (30 с)" if self.settings["srv_auto"]
+                   else "Автообновление выключено", "info")
+
+    def cancel_auto(self):
+        if self._srv_auto_after:
+            try:
+                self.after_cancel(self._srv_auto_after)
+            except tk.TclError as err:
+                print(f"[Автообновление] отмена таймера: {err}")
+            self._srv_auto_after = None
+
+    def schedule_auto(self):
+        self.cancel_auto()
+        if self._closing:
+            return
+        if self.settings.get("srv_auto") and self.current_page == "servers":
+            self._srv_auto_after = self.after(30000, self._auto_tick)
+
+    def _auto_tick(self):
+        self._srv_auto_after = None
+        if self.settings.get("srv_auto") and self.current_page == "servers" and not self._srv_scanning:
+            self.start_server_scan(silent=True)
+        self.schedule_auto()
+
+    def open_servers_for(self, pid=None):
+        pid = pid or RobloxCore.parse_place_id(self.entry_place.get())
+        if not pid and self.games:
+            pid = self.games[0]["id"]
+        if not pid:
+            self.toast("Сначала укажите Place ID игры", "err")
+            return
+        self.entry_srv_place.delete(0, "end")
+        self.entry_srv_place.insert(0, pid)
+        self.show_page("servers")
+        self.start_server_scan()
+
+    def read_srv_filters(self):
+        def num(entry, default, lo, hi):
+            try:
+                return max(lo, min(hi, int(entry.get())))
+            except ValueError:
+                self.toast(f"Некорректное число в фильтре, беру {default}", "warn")
+                return default
+        self.settings["srv_max_ping"] = num(self.entry_max_ping, 200, 0, 5000)
+        self.settings["srv_min_free"] = num(self.entry_min_free, 1, 0, 100)
+        self.settings["srv_min_players"] = num(self.entry_min_players, 0, 0, 100)
+        self.settings["srv_hide_full"] = self.var_hide_full.get()
+        self.save_config()
+
+    def start_server_scan(self, silent=False):
+        if self._srv_scanning:
+            return
+        pid = RobloxCore.parse_place_id(self.entry_srv_place.get())
+        if not pid:
+            self.toast("Укажите Place ID игры для поиска серверов", "err")
+            return
+        self.read_srv_filters()
+        self.settings["srv_place"] = pid
+        self.save_config()
+        self._srv_scanning = True
+        self.btn_scan.configure(text="Поиск…", state="disabled")
+        if not silent:
+            self.lbl_srv_status.configure(text="Сканирую публичные серверы…", text_color=MUTED)
+        threading.Thread(target=self._scan_worker,
+                         args=(pid, int(self.settings["srv_pages"]), silent), daemon=True).start()
+
+    def _scan_worker(self, pid, pages, silent):
+        servers, err = self.core.fetch_servers(pid, pages)
+        self.post_ui(lambda: self._scan_done(pid, servers, err, silent))
+
+    def _scan_done(self, pid, servers, err, silent):
+        self._srv_scanning = False
+        if self.btn_scan.winfo_exists():
+            self.btn_scan.configure(text="🔎 Найти серверы", state="normal")
+        self.srv_raw = servers
+        self.srv_pid = pid
+        self.render_servers(err)
+        if err and not silent:
+            self.toast(err, "warn")
+        elif not silent:
+            self.toast(f"Найдено серверов: {len(servers)}", "ok")
+        self.schedule_auto()
+
+    def score_server(self, s, max_ping):
+        ping = s["ping"] if s["ping"] > 0 else 999
+        pn = min(1.0, ping / max(60, max_ping))
+        load = (s["playing"] / s["max"]) if s["max"] else 1.0
+        w = int(self.settings["srv_weight"]) / 100.0
+        return w * pn + (1 - w) * load
+
+    def render_servers(self, err=None):
+        for w in self.srv_rows.winfo_children():
+            w.destroy()
+        raw = self.srv_raw
+        if not raw:
+            self.srv_results = []
+            msg = err or "Список пуст — нажмите «Найти серверы»."
+            ctk.CTkLabel(self.srv_rows, text=msg, font=F(12), text_color=MUTED
+                         ).grid(row=0, column=0, columnspan=7, sticky="w", pady=14)
+            self.lbl_srv_status.configure(text=msg, text_color=MUTED)
+            return
+
+        mp = int(self.settings["srv_max_ping"])
+        mf = int(self.settings["srv_min_free"])
+        mn = int(self.settings["srv_min_players"])
+        hide_full = bool(self.settings["srv_hide_full"])
+        pool = []
+        for s in raw:
+            free = max(0, s["max"] - s["playing"])
+            if hide_full and s["max"] and s["playing"] >= s["max"]:
+                continue
+            if free < mf or s["playing"] < mn:
+                continue
+            if mp > 0 and s["ping"] > mp:
+                continue
+            pool.append(s)
+
+        max_ping = max([s["ping"] for s in pool] or [100])
+        mode = self.settings["srv_mode"]
+        if mode == "Минимальный пинг":
+            pool.sort(key=lambda s: (s["ping"] if s["ping"] > 0 else 9999, s["playing"]))
+        elif mode == "Минимум игроков":
+            pool.sort(key=lambda s: (s["playing"], s["ping"] if s["ping"] > 0 else 9999))
+        else:
+            pool.sort(key=lambda s: self.score_server(s, max_ping))
+        self.srv_results = pool
+
+        self.lbl_srv_status.configure(
+            text=f"Режим: {mode} • подходит {len(pool)} из {len(raw)} серверов • "
+                 f"показано лучших {min(30, len(pool))}",
+            text_color=GREEN if pool else AMBER)
+
+        if not pool:
+            ctk.CTkLabel(self.srv_rows, text="Под фильтры ничего не подошло. Поднимите лимит пинга "
+                                             "или уменьшите число свободных мест.",
+                         font=F(12), text_color=AMBER).grid(row=0, column=0, columnspan=7, sticky="w", pady=14)
+            return
+
+        for i, s in enumerate(pool[:30]):
+            ping = s["ping"]
+            grade, gcol = connection_grade(ping)
+            region = s.get("location") or region_hint(ping)
+            ctk.CTkLabel(self.srv_rows, text=str(i + 1), font=F(12, "bold"),
+                         text_color=MUTED if i else GREEN, anchor="w",
+                         fg_color=CARD2 if i % 2 == 0 else CARD,
+                         corner_radius=6, width=30).grid(row=i, column=0, sticky="w", pady=2)
+            ctk.CTkLabel(self.srv_rows, text=f"{ping} мс" if ping else "—", font=F(12, "bold"),
+                         text_color=gcol, anchor="w").grid(row=i, column=1, sticky="w", pady=2)
+            ctk.CTkLabel(self.srv_rows, text=f"{s['playing']} / {s['max']}", font=F(12),
+                         text_color=TEXT, anchor="w").grid(row=i, column=2, sticky="w", pady=2)
+            ratio = (s["playing"] / s["max"]) if s["max"] else 0
+            bar = ctk.CTkProgressBar(self.srv_rows, width=92, height=8, corner_radius=4,
+                                     progress_color=RED if ratio > 0.85 else (AMBER if ratio > 0.5 else GREEN),
+                                     fg_color=BORDER)
+            bar.set(min(1.0, max(0.0, ratio)))
+            bar.grid(row=i, column=3, sticky="w", pady=2)
+            ctk.CTkLabel(self.srv_rows, text=f"{s['fps']:.0f}", font=F(12),
+                         text_color=MUTED, anchor="w").grid(row=i, column=4, sticky="w", pady=2)
+            ctk.CTkLabel(self.srv_rows, text=f"● {grade}\n{region}", font=F(11),
+                         text_color=gcol, anchor="w", justify="left").grid(row=i, column=5, sticky="w", pady=2)
+            act = ctk.CTkFrame(self.srv_rows, fg_color="transparent")
+            act.grid(row=i, column=6, sticky="w", pady=2)
+            ctk.CTkButton(act, text="▶ Зайти", width=80, height=28, corner_radius=8, font=F(11, "bold"),
+                          fg_color=GREEN if i == 0 else CARD2,
+                          hover_color=GREEN_H if i == 0 else BORDER,
+                          text_color="#FFFFFF" if i == 0 else TEXT,
+                          command=lambda srv=s: self.join_server(srv)).pack(side="left")
+            ctk.CTkButton(act, text="⧉", width=28, height=28, corner_radius=8, font=F(12),
+                          fg_color=CARD, hover_color=BORDER, text_color=MUTED,
+                          command=lambda srv=s: self.copy_server_link(srv)).pack(side="left", padx=(6, 0))
+            ctk.CTkButton(act, text="Job ID", width=62, height=28, corner_radius=8, font=F(11),
+                          fg_color=CARD, hover_color=self.accent, text_color=MUTED,
+                          command=lambda srv=s: self.copy_job_id(srv)).pack(side="left", padx=(6, 0))
+
+    def join_server(self, s):
+        pid = self.srv_pid or RobloxCore.parse_place_id(self.entry_srv_place.get())
+        if not pid:
+            self.toast("Неизвестен Place ID", "err")
+            return
+        self.apply_before_launch(quiet=True)
+        self.core.launch_server(pid, s["id"])
+        game = next((g for g in self.games if g["id"] == pid), None)
+        name = (game.get("name") if game else None) or f"Place {pid}"
+        self.record_history(pid, name)
+        self.start_session(pid, name)
+        self.toast(f"Заход на сервер: {s['ping']} мс, {s['playing']}/{s['max']} игроков", "ok")
+        self.after_launch()
+
+    def join_best_server(self):
+        if not self.srv_results:
+            self.toast("Сначала найдите серверы", "warn")
+            return
+        self.join_server(self.srv_results[0])
+
+    def copy_server_link(self, s):
+        pid = self.srv_pid or self.entry_srv_place.get().strip()
+        self.copy_text(f"roblox://experiences/start?placeId={pid}&gameInstanceId={s['id']}",
+                       "Ссылка на сервер скопирована")
+
+    def copy_job_id(self, s):
+        self.copy_text(s["id"], f"Job ID скопирован: {s['id'][:8]}…")
+
+    def copy_text(self, text, ok_msg):
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(text)
+            self.toast(ok_msg, "ok")
+        except tk.TclError as err:
+            print(f"[Буфер обмена] {err}")
+            self.toast("Не удалось скопировать в буфер обмена", "err")
+
+    # ---------------- ДРУЗЬЯ ----------------
+    def build_friends(self, container):
+        p = self.scroll(container)
+        self.page_head(p, "Друзья", "Кто из друзей сейчас в игре, кто просто в сети, и заход к ним в один клик.")
+
+        c0 = self.card(p, "АККАУНТ ROBLOX")
+        ctk.CTkLabel(c0, text="Откройте сайт Roblox в своём браузере и войдите в аккаунт (если ещё не вошли). "
+                              "Лаунчер сам найдёт вход в cookie браузера — никаких дополнительных программ не нужно.",
+                     font=F(11), text_color=MUTED, wraplength=700, justify="left").pack(anchor="w", padx=18, pady=(10, 10))
+        rsite = ctk.CTkFrame(c0, fg_color="transparent")
+        rsite.pack(fill="x", padx=18, pady=(0, 8))
+        self.btn_open_site = self.acc_btn(rsite, text="🌐 Открыть сайт Roblox", width=200, height=42,
+                                          corner_radius=10, font=F(13, "bold"), command=self.on_open_browser)
+        self.btn_open_site.pack(side="left")
+        self.btn_grab = ctk.CTkButton(rsite, text="🔑 Забрать вход из браузера", width=220, height=42,
+                                      corner_radius=10, font=F(13, "bold"), fg_color=GREEN,
+                                      hover_color=GREEN_H, command=lambda: self.grab_cookie())
+        self.btn_grab.pack(side="left", padx=(8, 0))
+        self.opt_browser = ctk.CTkOptionMenu(rsite, values=BROWSERS, width=120, height=42,
+                                             corner_radius=10, font=F(12), fg_color=CARD2,
+                                             button_color=BORDER, button_hover_color=self.accent,
+                                             dropdown_fg_color=CARD2, dropdown_hover_color=BORDER,
+                                             text_color=TEXT, command=self.on_browser_pick)
+        self.opt_browser.set(self.settings.get("browser", "Авто"))
+        self.opt_browser.pack(side="left", padx=(8, 0))
+        ctk.CTkButton(rsite, text="Выйти", width=80, height=42, corner_radius=10, font=F(12),
+                      fg_color=CARD2, hover_color=RED, text_color=TEXT,
+                      command=self.on_friends_logout).pack(side="left", padx=(8, 0))
+        self.btn_manual = ctk.CTkButton(rsite, text="Cookie вручную", width=140, height=42,
+                                        corner_radius=10, font=F(12), fg_color=CARD, hover_color=CARD2,
+                                        text_color=MUTED, border_width=1, border_color=BORDER,
+                                        command=self.toggle_manual_cookie)
+        self.btn_manual.pack(side="left", padx=(8, 0))
+
+        self.manual_row = ctk.CTkFrame(c0, fg_color="transparent")
+        self.entry_cookie = ctk.CTkEntry(self.manual_row, height=38, corner_radius=10, font=F(12), show="•",
+                                         placeholder_text="Запасной способ: значение .ROBLOSECURITY",
+                                         fg_color=CARD2, border_color=BORDER, text_color=TEXT)
+        self.entry_cookie.pack(side="left", fill="x", expand=True)
+        self.entry_cookie.bind("<Return>", lambda e: self.on_friends_login())
+        ctk.CTkButton(self.manual_row, text="📋", width=42, height=38, corner_radius=10, font=F(15),
+                      fg_color=CARD2, hover_color=BORDER, text_color=TEXT,
+                      command=self.paste_cookie).pack(side="left", padx=(6, 0))
+        self.btn_login = self.acc_btn(self.manual_row, text="Войти", width=100, height=38,
+                                      corner_radius=10, font=F(13, "bold"), command=self.on_friends_login)
+        self.btn_login.pack(side="left", padx=(8, 0))
+
+        self.lbl_account = ctk.CTkLabel(c0, text="", font=F(12, "bold"), text_color=MUTED)
+        self.lbl_account.pack(anchor="w", padx=18, pady=(4, 6))
+        ctk.CTkLabel(c0, text="Читаются только cookie roblox.com из вашего браузера, они хранятся в скрытой папке "
+                              "лаунчера и отправляются только на roblox.com. Если Chrome/Edge включил защиту "
+                              "App-Bound (v20), выберите Firefox или вставьте cookie вручную.",
+                     font=F(10), text_color=AMBER, wraplength=700, justify="left").pack(anchor="w", padx=18, pady=(0, 14))
+
+        c1 = self.card(p, "СПИСОК ДРУЗЕЙ")
+        r1 = ctk.CTkFrame(c1, fg_color="transparent")
+        r1.pack(fill="x", padx=18, pady=(12, 8))
+        self.opt_friends_filter = ctk.CTkOptionMenu(r1, values=FRIEND_FILTERS, width=140, height=36,
+                                                    corner_radius=10, font=F(12), fg_color=CARD2,
+                                                    button_color=BORDER, button_hover_color=self.accent,
+                                                    dropdown_fg_color=CARD2, dropdown_hover_color=BORDER,
+                                                    text_color=TEXT, command=self.on_friends_filter)
+        self.opt_friends_filter.set(self.settings["friends_filter"])
+        self.opt_friends_filter.pack(side="left")
+        self.entry_friends_search = ctk.CTkEntry(r1, width=200, height=36, corner_radius=10, font=F(12),
+                                                 placeholder_text="Поиск по нику…", fg_color=CARD2,
+                                                 border_color=BORDER, text_color=TEXT)
+        self.entry_friends_search.pack(side="left", padx=(10, 0))
+        self.entry_friends_search.bind("<KeyRelease>", lambda e: self.on_friends_search())
+        self.btn_friends_refresh = self.acc_btn(r1, text="Обновить", width=110, height=36,
+                                                corner_radius=10, font=F(12, "bold"),
+                                                command=lambda: self.refresh_friends())
+        self.btn_friends_refresh.pack(side="left", padx=(10, 0))
+        self.var_friends_auto = BooleanVar(value=self.settings["friends_auto"])
+        swfa = ctk.CTkSwitch(r1, text="Авто 60 с", font=F(12), text_color=TEXT,
+                             variable=self.var_friends_auto, progress_color=self.accent, fg_color=CARD2,
+                             command=self.on_friends_auto)
+        swfa.pack(side="left", padx=(16, 0))
+        self._accent_switches.append(swfa)
+
+        self.lbl_friends_status = ctk.CTkLabel(c1, text="", font=F(12), text_color=MUTED)
+        self.lbl_friends_status.pack(anchor="w", padx=18, pady=(0, 8))
+        self.friends_rows = ctk.CTkFrame(c1, fg_color="transparent")
+        self.friends_rows.pack(fill="x", padx=14, pady=(0, 14))
+        self.refresh_account_label()
+        self.refresh_friends_view()
+
+    def refresh_account_label(self):
+        if self.settings.get("rbx_cookie") and self.settings.get("rbx_user_id"):
+            name = self.settings.get("rbx_user_display") or self.settings.get("rbx_user_name")
+            self.lbl_account.configure(
+                text=f"● Вход выполнен: {name} (@{self.settings.get('rbx_user_name')})", text_color=GREEN)
+        else:
+            self.lbl_account.configure(text="● Вход не выполнен — откройте сайт и нажмите «Забрать вход»",
+                                       text_color=MUTED)
+
+    def on_browser_pick(self, value):
+        self.settings["browser"] = value
+        self.save_config()
+
+    def toggle_manual_cookie(self):
+        self._manual_open = not self._manual_open
+        if self._manual_open:
+            self.manual_row.pack(fill="x", padx=18, pady=(0, 8), before=self.lbl_account)
+            self.btn_manual.configure(text="Скрыть ручной ввод")
+        else:
+            self.manual_row.pack_forget()
+            self.btn_manual.configure(text="Cookie вручную")
+
+    def paste_cookie(self):
+        inner_entry(self.entry_cookie).focus_set()
+        if entry_paste(self.entry_cookie, replace_all=True):
+            self.toast("Cookie вставлен — нажмите «Войти»", "ok")
+        else:
+            self.toast("Буфер обмена пуст", "warn")
+
+    # ---- вход из браузера ----
+    def on_open_browser(self):
+        webbrowser.open("https://www.roblox.com/login")
+        self.lbl_account.configure(text="● Ждём вход на сайте — проверяю браузер каждые 5 с…", text_color=AMBER)
+        self.toast("Открыт сайт Roblox. Войдите в аккаунт — вход подхватится сам", "info")
+        self._grab_deadline = time.monotonic() + 300
+        self.schedule_grab()
+
+    def cancel_grab(self):
+        if self._grab_job:
+            try:
+                self.after_cancel(self._grab_job)
+            except tk.TclError as err:
+                print(f"[Вход] отмена опроса: {err}")
+            self._grab_job = None
+
+    def schedule_grab(self):
+        self.cancel_grab()
+        if self._closing:
+            return
+        self._grab_job = self.after(5000, self._grab_tick)
+
+    def _grab_tick(self):
+        self._grab_job = None
+        if self._closing:
+            return
+        if time.monotonic() > self._grab_deadline:
+            self.refresh_account_label()
+            self.toast("Время ожидания входа истекло — нажмите «Забрать вход из браузера»", "warn")
+            return
+        self.grab_cookie(silent=True, retry=True)
+
+    def grab_cookie(self, silent=False, retry=False):
+        if self._grab_busy:
+            if retry:
+                self.schedule_grab()
+            return
+        self._grab_busy = True
+        prefer = self.settings.get("browser", "Авто")
+        if not silent and self.btn_grab.winfo_exists():
+            self.btn_grab.configure(text="Ищу вход…", state="disabled")
+        threading.Thread(target=self._grab_worker, args=(prefer, silent, retry), daemon=True).start()
+
+    def _grab_worker(self, prefer, silent, retry):
+        cookie, source, err = read_roblox_cookie(prefer)
+        me = None
+        if cookie:
+            try:
+                me = self.core.whoami(cookie)
+            except ApiError as e:
+                err = str(e)
+                cookie = None
+        self.post_ui(lambda: self._grab_done(cookie, me, source, err, silent, retry))
+
+    def _grab_done(self, cookie, me, source, err, silent, retry):
+        self._grab_busy = False
+        if self.btn_grab.winfo_exists():
+            self.btn_grab.configure(text="🔑 Забрать вход из браузера", state="normal")
+        if cookie and me:
+            self.cancel_grab()
+            self.settings["rbx_cookie"] = cookie
+            self.settings["rbx_user_id"] = me["id"]
+            self.settings["rbx_user_name"] = me["name"]
+            self.settings["rbx_user_display"] = me["display"]
+            self.save_config()
+            self.refresh_account_label()
+            if self._manual_open:
+                self.toggle_manual_cookie()
+            self.toast(f"Вход получен из {source}: {me['display'] or me['name']}", "ok")
+            self.refresh_friends()
+            return
+        if retry:
+            self.schedule_grab()
+            return
+        self.refresh_account_label()
+        self.toast(err or "Вход в браузере не найден", "warn")
+        if err and ("App-Bound" in err or "DPAPI" in err) and not self._manual_open:
+            self.toggle_manual_cookie()
+
+    # ---- вход по cookie (запасной способ) ----
+    def on_friends_login(self):
+        raw = self.entry_cookie.get().strip()
+        if not raw:
+            self.toast("Вставьте значение cookie .ROBLOSECURITY", "err")
+            return
+        cookie = raw.split(".ROBLOSECURITY=", 1)[-1].strip() if ".ROBLOSECURITY=" in raw else raw
+        cookie = cookie.strip().strip(";").strip('"')
+        self.btn_login.configure(text="Проверка…", state="disabled")
+        threading.Thread(target=self._login_worker, args=(cookie,), daemon=True).start()
+
+    def _login_worker(self, cookie):
+        try:
+            me = self.core.whoami(cookie)
+        except ApiError as err:
+            self.post_ui(lambda: self._login_done(None, cookie, str(err)))
+            return
+        self.post_ui(lambda: self._login_done(me, cookie, None))
+
+    def _login_done(self, me, cookie, err):
+        if self.btn_login.winfo_exists():
+            self.btn_login.configure(text="Войти", state="normal")
+        if err or not me:
+            self.refresh_account_label()
+            self.toast(err or "Не удалось войти", "err")
+            return
+        self.settings["rbx_cookie"] = cookie
+        self.settings["rbx_user_id"] = me["id"]
+        self.settings["rbx_user_name"] = me["name"]
+        self.settings["rbx_user_display"] = me["display"]
+        self.save_config()
+        self.entry_cookie.delete(0, "end")
+        if self._manual_open:
+            self.toggle_manual_cookie()
+        self.refresh_account_label()
+        self.toast(f"Вход выполнен: {me['display'] or me['name']}", "ok")
+        self.refresh_friends()
+
+    def on_friends_logout(self):
+        self.cancel_grab()
+        self.settings["rbx_cookie"] = ""
+        self.settings["rbx_user_id"] = ""
+        self.settings["rbx_user_name"] = ""
+        self.settings["rbx_user_display"] = ""
+        self.friends = []
+        self.save_config()
+        self.cancel_friends_auto()
+        self.refresh_account_label()
+        self.refresh_friends_view()
+        self.update_friends_badge()
+        self.toast("Выход выполнен, сессия удалена из лаунчера", "ok")
+
+    def on_friends_filter(self, value):
+        self.settings["friends_filter"] = value
+        self.save_config()
+        self.refresh_friends_view()
+
+    def on_friends_search(self):
+        self._friends_search = self.entry_friends_search.get().lower().strip()
+        self.refresh_friends_view()
+
+    def on_friends_auto(self):
+        self.settings["friends_auto"] = self.var_friends_auto.get()
+        self.save_config()
+        self.schedule_friends_auto()
+        self.toast("Автообновление друзей включено (60 с)" if self.settings["friends_auto"]
+                   else "Автообновление друзей выключено", "info")
+
+    def cancel_friends_auto(self):
+        if self._friends_after:
+            try:
+                self.after_cancel(self._friends_after)
+            except tk.TclError as err:
+                print(f"[Друзья] отмена таймера: {err}")
+            self._friends_after = None
+
+    def schedule_friends_auto(self):
+        self.cancel_friends_auto()
+        if self._closing:
+            return
+        if self.settings.get("friends_auto") and self.settings.get("rbx_cookie"):
+            self._friends_after = self.after(60000, self._friends_tick)
+
+    def _friends_tick(self):
+        self._friends_after = None
+        if self.settings.get("friends_auto") and not self._friends_busy:
+            self.refresh_friends(silent=True)
+        self.schedule_friends_auto()
+
+    def refresh_friends(self, silent=False):
+        if self._friends_busy:
+            return
+        cookie = self.settings.get("rbx_cookie")
+        uid = self.settings.get("rbx_user_id")
+        if not cookie or not uid:
+            if not silent:
+                self.toast("Сначала заберите вход из браузера", "warn")
+            self.refresh_friends_view()
+            return
+        self._friends_busy = True
+        if self.btn_friends_refresh.winfo_exists():
+            self.btn_friends_refresh.configure(text="Загрузка…", state="disabled")
+        if not silent:
+            self.lbl_friends_status.configure(text="Получаю список друзей и их статус…", text_color=MUTED)
+        threading.Thread(target=self._friends_worker, args=(cookie, uid, silent), daemon=True).start()
+
+    def _friends_worker(self, cookie, uid, silent):
+        try:
+            friends = self.core.fetch_friends(uid, cookie)
+            presence = self.core.fetch_presence([f["id"] for f in friends], cookie) if friends else {}
+        except ApiError as err:
+            self.post_ui(lambda: self._friends_done(None, str(err), silent))
+            return
+        merged = []
+        for f in friends:
+            p = presence.get(f["id"], {})
+            merged.append({**f,
+                           "type": int(p.get("type", 0)),
+                           "location": p.get("location", ""),
+                           "place": p.get("place"),
+                           "job": p.get("job"),
+                           "universe": p.get("universe"),
+                           "last_online": p.get("last_online", "")})
+        missing = [f["id"] for f in merged if not (self.core.avatars_dir / f"{f['id']}.png").exists()][:80]
+        if missing:
+            try:
+                urls = self.core.fetch_avatar_urls(missing)
+            except ApiError as err:
+                print(f"[Друзья] аватарки: {err}")
+                urls = {}
+            for uid2, url in urls.items():
+                try:
+                    data = self.core.download(url)
+                    (self.core.avatars_dir / f"{uid2}.png").write_bytes(data)
+                except (OSError, urllib.error.URLError) as err:
+                    print(f"[Друзья] аватар {uid2}: {err}")
+        self.post_ui(lambda: self._friends_done(merged, None, silent))
+
+    def _friends_done(self, merged, err, silent):
+        self._friends_busy = False
+        if self.btn_friends_refresh.winfo_exists():
+            self.btn_friends_refresh.configure(text="Обновить", state="normal")
+        if err:
+            self.lbl_friends_status.configure(text=err, text_color=RED)
+            if not silent:
+                self.toast(err, "err")
+            self.refresh_friends_view()
+            self.schedule_friends_auto()
+            return
+        self.friends = merged or []
+        self.save_config()
+        self.load_friend_avatars()
+        self.refresh_friends_view()
+        self.update_friends_badge()
+        playing = sum(1 for f in self.friends if f.get("type") == 2)
+        if not silent:
+            self.toast(f"Друзей: {len(self.friends)} • в игре: {playing}", "ok")
+        self.schedule_friends_auto()
+
+    def load_friend_avatars(self):
+        for f in self.friends:
+            uid = f["id"]
+            if uid in self.friend_avatars:
+                continue
+            path = self.core.avatars_dir / f"{uid}.png"
+            if path.exists():
+                try:
+                    self.friend_avatars[uid] = ctk.CTkImage(Image.open(path).convert("RGBA"), size=(44, 44))
+                except (OSError, ValueError) as err:
+                    print(f"[Аватар {uid}] {err}")
+
+    def friend_status(self, f):
+        t = int(f.get("type", 0))
+        if t == 2:
+            return f"🎮 В игре: {f.get('location') or 'игра'}", GREEN
+        if t == 3:
+            return "🛠 В Roblox Studio", AMBER
+        if t == 1:
+            return "🟢 В сети (на сайте / в приложении)", self.accent
+        return "⚪ Не в сети", MUTED
+
+    def refresh_friends_view(self):
+        if not self.friends_rows.winfo_exists():
+            return
+        for w in self.friends_rows.winfo_children():
+            w.destroy()
+        playing = [f for f in self.friends if int(f.get("type", 0)) == 2]
+        studio = [f for f in self.friends if int(f.get("type", 0)) == 3]
+        online = [f for f in self.friends if int(f.get("type", 0)) == 1]
+        offline = [f for f in self.friends if int(f.get("type", 0)) == 0]
+
+        if not self.settings.get("rbx_cookie"):
+            self.lbl_friends_status.configure(text="Заберите вход из браузера, чтобы увидеть друзей.",
+                                              text_color=MUTED)
+            ctk.CTkLabel(self.friends_rows, text="Список пуст: нужен вход в аккаунт Roblox.",
+                         font=F(12), text_color=MUTED).pack(anchor="w", padx=6, pady=12)
+            return
+
+        mode = self.settings["friends_filter"]
+        if mode == "В игре":
+            pool = playing + studio
+        elif mode == "В сети":
+            pool = playing + studio + online
+        elif mode == "Не в сети":
+            pool = offline
+        else:
+            pool = playing + studio + online + offline
+        if self._friends_search:
+            pool = [f for f in pool
+                    if self._friends_search in (f.get("name") or "").lower()
+                    or self._friends_search in (f.get("display") or "").lower()]
+        order = {2: 0, 3: 1, 1: 2, 0: 3}
+        pool.sort(key=lambda f: (order.get(int(f.get("type", 0)), 4), (f.get("display") or "").lower()))
+
+        self.lbl_friends_status.configure(
+            text=f"🎮 В игре: {len(playing)} • 🟢 В сети: {len(online) + len(studio)} • "
+                 f"⚪ Не в сети: {len(offline)} • всего друзей: {len(self.friends)} • показано: {len(pool)}",
+            text_color=GREEN if playing else MUTED)
+
+        if not pool:
+            text = ("Сейчас никто из друзей не играет." if mode == "В игре"
+                    else "Под фильтр никто не попал.")
+            ctk.CTkLabel(self.friends_rows, text=text, font=F(12), text_color=MUTED).pack(anchor="w", padx=6, pady=12)
+            return
+
+        for f in pool[:120]:
+            self.make_friend_row(f)
+
+    def make_friend_row(self, f):
+        uid = f["id"]
+        status, col = self.friend_status(f)
+        in_game = int(f.get("type", 0)) == 2 and bool(f.get("place"))
+        row = ctk.CTkFrame(self.friends_rows, fg_color=CARD2, corner_radius=10,
+                           border_width=1, border_color=mix(GREEN, CARD2, 0.6) if in_game else CARD2)
+        row.pack(fill="x", padx=4, pady=3)
+        avatar = self.friend_avatars.get(uid) or ctk.CTkImage(
+            make_avatar(f.get("display") or f.get("name"), uid, size=44), size=(44, 44))
+        ctk.CTkLabel(row, image=avatar, text="").pack(side="left", padx=(10, 10), pady=8)
+        info = ctk.CTkFrame(row, fg_color="transparent")
+        info.pack(side="left", fill="x", expand=True, pady=6)
+        ctk.CTkLabel(info, text=f"{f.get('display') or f.get('name')}  (@{f.get('name')})",
+                     font=F(13, "bold"), text_color=TEXT, anchor="w").pack(anchor="w")
+        ctk.CTkLabel(info, text=status, font=F(11), text_color=col, anchor="w").pack(anchor="w")
+        ctk.CTkButton(row, text="Профиль", width=84, height=30, corner_radius=8, font=F(11),
+                      fg_color=CARD, hover_color=BORDER, text_color=MUTED,
+                      command=lambda i=uid: webbrowser.open(f"https://www.roblox.com/users/{i}/profile")
+                      ).pack(side="right", padx=(0, 10), pady=8)
+        ctk.CTkButton(row, text="▶ Зайти к другу", width=132, height=30, corner_radius=8, font=F(11, "bold"),
+                      fg_color=GREEN if in_game else CARD,
+                      hover_color=GREEN_H if in_game else CARD,
+                      text_color="#FFFFFF" if in_game else MUTED,
+                      state="normal" if in_game else "disabled",
+                      command=lambda fr=f: self.join_friend(fr)).pack(side="right", padx=(0, 8), pady=8)
+
+    def join_friend(self, f):
+        place = f.get("place")
+        if not place:
+            self.toast("Roblox не сообщил, в какой игре друг", "warn")
+            return
+        job = f.get("job")
+        self.apply_before_launch(quiet=True)
+        if job:
+            self.core.launch_server(place, job)
+        else:
+            self.core.launch_place(place)
+        name = f.get("location") or f"Place {place}"
+        self.record_history(place, name)
+        self.start_session(place, name)
+        who = f.get("display") or f.get("name")
+        self.toast(f"Захожу к {who} • {name}", "ok")
+        self.after_launch()
+
+    def update_friends_badge(self):
+        playing = sum(1 for f in self.friends if int(f.get("type", 0)) == 2)
+        online = sum(1 for f in self.friends if int(f.get("type", 0)) in (1, 3))
+        if self.nav.get("friends") and self.nav["friends"].winfo_exists():
+            suffix = f" ({playing})" if playing else ""
+            self.nav["friends"].configure(text=f"👥   Друзья{suffix}")
+        if self.friends_chip.winfo_exists():
+            if not self.settings.get("rbx_cookie"):
+                self.friends_chip.configure(text="👥 Друзья: нужен вход", text_color=MUTED)
+            else:
+                self.friends_chip.configure(text=f"👥 В игре: {playing} • в сети: {online}",
+                                            text_color=GREEN if playing else MUTED)
 
     # ---------------- ЗВУК ----------------
     def build_sound(self, container):
@@ -905,11 +2486,13 @@ class LauncherApp(ctk.CTk):
             return
         try:
             self.core.replace_client_file("sounds", base / name, Path(path).read_bytes())
-            self.mods["sounds"][name] = path
-            self.mark_mods_version()
-            self.toast(f"Звук заменён: {name}", "ok")
-        except Exception as e:
-            self.toast(f"Ошибка замены: {e}", "err")
+        except OSError as err:
+            self.toast(f"Ошибка замены: {err}", "err")
+            self.refresh_mod_labels("sounds")
+            return
+        self.mods["sounds"][name] = path
+        self.mark_mods_version()
+        self.toast(f"Звук заменён: {name}", "ok")
         self.refresh_mod_labels("sounds")
 
     # ---------------- ШРИФТ ----------------
@@ -951,7 +2534,7 @@ class LauncherApp(ctk.CTk):
 
         c2 = self.card(p, "ШРИФТ ИГРЫ ROBLOX")
         self.lbl_font_targets = ctk.CTkLabel(c2, text="", font=F(11), text_color=MUTED,
-                                             wraplength=660, justify="left")
+                                             wraplength=700, justify="left")
         self.lbl_font_targets.pack(anchor="w", padx=18, pady=(10, 8))
         self.lbl_font_status = ctk.CTkLabel(c2, text="", font=F(12), text_color=MUTED)
         self.lbl_font_status.pack(anchor="w", padx=18, pady=(0, 8))
@@ -982,10 +2565,7 @@ class LauncherApp(ctk.CTk):
         fam = self.settings["ui_font"]
         scale = float(self.settings["ui_scale"])
         for f, base in _FONTS:
-            try:
-                f.configure(family=fam, size=max(9, int(round(base * scale))))
-            except Exception:
-                pass
+            f.configure(family=fam, size=max(9, int(round(base * scale))))
 
     def on_scale(self, v):
         self.settings["ui_scale"] = round(float(v), 2)
@@ -1002,14 +2582,18 @@ class LauncherApp(ctk.CTk):
         if not targets:
             self.toast("Шрифты клиента не найдены", "err")
             return
-        data = Path(path).read_bytes()
+        try:
+            data = Path(path).read_bytes()
+        except OSError as err:
+            self.toast(f"Не удалось прочитать файл: {err}", "err")
+            return
         n = 0
         for t in targets:
             try:
                 self.core.replace_client_file("fonts", t, data)
                 n += 1
-            except Exception:
-                pass
+            except OSError as err:
+                print(f"[Шрифт игры] {t.name}: {err}")
         self.mods["font"] = path
         self.mark_mods_version()
         self.toast(f"Шрифт игры заменён ({n} файлов): {Path(path).name}", "ok")
@@ -1080,8 +2664,8 @@ class LauncherApp(ctk.CTk):
                 make_cursor(kind, size, self.accent).save(buf, "PNG")
                 self.core.replace_client_file("cursors", t, buf.getvalue())
                 n += 1
-            except Exception:
-                pass
+            except (OSError, ValueError) as err:
+                print(f"[Курсор] {t.name}: {err}")
         self.mods["cursor"] = {"kind": kind, "path": None}
         self.mark_mods_version()
         self.toast(f"Курсор игры: {dict(CURSOR_PRESETS).get(kind, kind)} ({n} файлов)", "ok")
@@ -1094,12 +2678,11 @@ class LauncherApp(ctk.CTk):
             return
         try:
             src = Image.open(path).convert("RGBA")
-        except Exception:
-            self.toast("Не удалось открыть PNG", "err")
+        except (OSError, ValueError) as err:
+            self.toast(f"Не удалось открыть PNG: {err}", "err")
             return
-        targets = self._cursor_targets()
         n = 0
-        for t in targets:
+        for t in self._cursor_targets():
             try:
                 with Image.open(t) as im:
                     size = im.size
@@ -1107,8 +2690,8 @@ class LauncherApp(ctk.CTk):
                 src.resize(size, Image.LANCZOS).save(buf, "PNG")
                 self.core.replace_client_file("cursors", t, buf.getvalue())
                 n += 1
-            except Exception:
-                pass
+            except (OSError, ValueError) as err:
+                print(f"[Курсор] {t.name}: {err}")
         self.mods["cursor"] = {"kind": None, "path": path}
         self.mark_mods_version()
         self.toast(f"Свой курсор применён ({n} файлов)", "ok")
@@ -1131,8 +2714,8 @@ class LauncherApp(ctk.CTk):
         cur = LAUNCHER_CURSORS.get(self.settings["launcher_cursor"], "")
         try:
             self.configure(cursor=cur or "arrow")
-        except Exception:
-            pass
+        except tk.TclError as err:
+            print(f"[Курсор окна] {err}")
 
     # ---------------- FASTFLAGS ----------------
     def build_flags(self, container):
@@ -1181,7 +2764,7 @@ class LauncherApp(ctk.CTk):
 
         c3 = self.card(p, "ФАЙЛ ФЛАГОВ")
         self.lbl_flags_path = ctk.CTkLabel(c3, text="", font=F(11), text_color=MUTED,
-                                           wraplength=660, justify="left")
+                                           wraplength=700, justify="left")
         self.lbl_flags_path.pack(anchor="w", padx=18, pady=(10, 8))
         br = ctk.CTkFrame(c3, fg_color="transparent")
         br.pack(fill="x", padx=18, pady=(0, 16))
@@ -1216,8 +2799,9 @@ class LauncherApp(ctk.CTk):
         swa.pack(anchor="w", padx=18, pady=(12, 6))
         self._accent_switches.append(swa)
         self.var_close = BooleanVar(value=self.settings["close_after"])
-        swc = ctk.CTkSwitch(c2, text="Закрывать лаунчер после запуска игры", font=F(13), text_color=TEXT,
-                            variable=self.var_close, progress_color=self.accent, fg_color=CARD2,
+        swc = ctk.CTkSwitch(c2, text="Закрывать лаунчер после запуска (трекер времени тогда не работает)",
+                            font=F(13), text_color=TEXT, variable=self.var_close,
+                            progress_color=self.accent, fg_color=CARD2,
                             command=lambda: self.set_flag("close_after", self.var_close.get()))
         swc.pack(anchor="w", padx=18, pady=(6, 16))
         self._accent_switches.append(swc)
@@ -1250,8 +2834,11 @@ class LauncherApp(ctk.CTk):
                       command=self.regen_icon).pack(side="left", padx=(10, 0))
 
         c5 = self.card(p, "ДАННЫЕ")
+        ctk.CTkLabel(c5, text="Настройки, иконки, аватарки друзей, бэкапы и кэш лежат в скрытой папке "
+                              "%LOCALAPPDATA%\\Roblox\\launcher_data",
+                     font=F(11), text_color=MUTED).pack(anchor="w", padx=18, pady=(8, 8))
         r5 = ctk.CTkFrame(c5, fg_color="transparent")
-        r5.pack(fill="x", padx=18, pady=(12, 8))
+        r5.pack(fill="x", padx=18, pady=(0, 8))
         ctk.CTkButton(r5, text="Восстановить настройки Roblox", height=36, corner_radius=10, font=F(12),
                       fg_color=CARD2, hover_color=BORDER, text_color=TEXT,
                       command=self.on_restore).pack(side="left")
@@ -1266,17 +2853,27 @@ class LauncherApp(ctk.CTk):
         ctk.CTkButton(r6, text="Импорт настроек…", height=36, corner_radius=10, font=F(12),
                       fg_color=CARD2, hover_color=BORDER, text_color=TEXT,
                       command=self.import_config).pack(side="left", padx=(10, 0))
-        ctk.CTkButton(r6, text="Папка лаунчера", height=36, corner_radius=10, font=F(12),
+        ctk.CTkButton(r6, text="Папка данных", height=36, corner_radius=10, font=F(12),
                       fg_color=CARD2, hover_color=BORDER, text_color=TEXT,
-                      command=lambda: self.open_path(self.core.base_dir)).pack(side="left", padx=(10, 0))
+                      command=lambda: self.open_path(self.core.data_dir)).pack(side="left", padx=(10, 0))
+        ctk.CTkButton(r6, text="Скрыть папку снова", height=36, corner_radius=10, font=F(12),
+                      fg_color=CARD2, hover_color=BORDER, text_color=TEXT,
+                      command=self.hide_data_again).pack(side="left", padx=(10, 0))
+
+    def hide_data_again(self):
+        if hide_folder(self.core.data_dir):
+            self.toast("Папка данных помечена как скрытая", "ok")
+        else:
+            self.toast("Не удалось установить атрибут «скрытый»", "warn")
 
     def regen_icon(self):
         try:
             ico = export_icon(self.core.data_dir)
-            setup_window_icon(self, self.core.data_dir)
-            self.toast(f"Иконка пересоздана: {ico}", "ok")
-        except Exception as e:
-            self.toast(f"Не удалось создать иконку: {e}", "err")
+        except OSError as err:
+            self.toast(f"Не удалось создать иконку: {err}", "err")
+            return
+        setup_window_icon(self, self.core.data_dir)
+        self.toast(f"Иконка пересоздана: {ico}", "ok")
 
     def mark_mods_version(self):
         v = self.core.get_latest_version_dir()
@@ -1295,13 +2892,18 @@ class LauncherApp(ctk.CTk):
         n = 0
         fp = self.mods.get("font")
         if fp and Path(fp).exists():
-            data = Path(fp).read_bytes()
-            for t in self.core.list_fonts():
-                try:
-                    self.core.replace_client_file("fonts", t, data)
-                    n += 1
-                except Exception:
-                    pass
+            try:
+                data = Path(fp).read_bytes()
+            except OSError as err:
+                print(f"[Моды] шрифт не читается: {err}")
+                data = None
+            if data:
+                for t in self.core.list_fonts():
+                    try:
+                        self.core.replace_client_file("fonts", t, data)
+                        n += 1
+                    except OSError as err:
+                        print(f"[Моды] {t.name}: {err}")
         cur = self.mods.get("cursor") or {}
         targets = self._cursor_targets()
         if cur.get("kind"):
@@ -1313,20 +2915,25 @@ class LauncherApp(ctk.CTk):
                     make_cursor(cur["kind"], size, self.accent).save(buf, "PNG")
                     self.core.replace_client_file("cursors", t, buf.getvalue())
                     n += 1
-                except Exception:
-                    pass
+                except (OSError, ValueError) as err:
+                    print(f"[Моды] курсор {t.name}: {err}")
         elif cur.get("path") and Path(cur["path"]).exists():
             try:
                 src = Image.open(cur["path"]).convert("RGBA")
+            except (OSError, ValueError) as err:
+                print(f"[Моды] свой курсор: {err}")
+                src = None
+            if src:
                 for t in targets:
-                    with Image.open(t) as im:
-                        size = im.size
-                    buf = io.BytesIO()
-                    src.resize(size, Image.LANCZOS).save(buf, "PNG")
-                    self.core.replace_client_file("cursors", t, buf.getvalue())
-                    n += 1
-            except Exception:
-                pass
+                    try:
+                        with Image.open(t) as im:
+                            size = im.size
+                        buf = io.BytesIO()
+                        src.resize(size, Image.LANCZOS).save(buf, "PNG")
+                        self.core.replace_client_file("cursors", t, buf.getvalue())
+                        n += 1
+                    except (OSError, ValueError) as err:
+                        print(f"[Моды] курсор {t.name}: {err}")
         base = self.core.sounds_dir()
         if base:
             for name, path in (self.mods.get("sounds") or {}).items():
@@ -1334,8 +2941,8 @@ class LauncherApp(ctk.CTk):
                     try:
                         self.core.replace_client_file("sounds", base / name, Path(path).read_bytes())
                         n += 1
-                    except Exception:
-                        pass
+                    except OSError as err:
+                        print(f"[Моды] звук {name}: {err}")
         self.mark_mods_version()
         self.toast(f"Моды переустановлены: {n} файлов" if n else "Нет сохранённых модов для установки",
                      "ok" if n else "warn")
@@ -1386,7 +2993,11 @@ class LauncherApp(ctk.CTk):
         prof = next((p for p in self.profiles if p["name"] == name), None)
         if not prof:
             return
+        keep_cookie = self.settings.get("rbx_cookie", "")
+        keep_uid = self.settings.get("rbx_user_id", "")
         self.settings.update(prof.get("settings", {}))
+        self.settings["rbx_cookie"] = keep_cookie
+        self.settings["rbx_user_id"] = keep_uid
         self.save_config()
         self.refresh_controls()
         self.toast(f"Профиль «{name}» загружен", "ok")
@@ -1417,22 +3028,44 @@ class LauncherApp(ctk.CTk):
         self.slider_scale.set(self.settings["ui_scale"])
         self.lbl_scale.configure(text=f"Масштаб текста: {int(round(self.settings['ui_scale'] * 100))}%")
         self.opt_lcursor.set(self.settings["launcher_cursor"])
+        self.opt_srv_mode.set(self.settings["srv_mode"])
+        self.opt_srv_pages.set(str(self.settings["srv_pages"]))
+        self.slider_weight.set(self.settings["srv_weight"])
+        self.var_hide_full.set(self.settings["srv_hide_full"])
+        self.var_srv_auto.set(self.settings["srv_auto"])
+        self.opt_friends_filter.set(self.settings["friends_filter"])
+        self.var_friends_auto.set(self.settings["friends_auto"])
+        self.opt_browser.set(self.settings.get("browser", "Авто"))
+        for entry, key in ((self.entry_max_ping, "srv_max_ping"),
+                           (self.entry_min_free, "srv_min_free"),
+                           (self.entry_min_players, "srv_min_players")):
+            entry.delete(0, "end")
+            entry.insert(0, str(self.settings[key]))
+        self.update_weight_label()
+        self.render_servers()
+        self.refresh_friends_view()
         self.refresh_accent_widgets()
         self.apply_ui_font()
         self.apply_launcher_cursor()
+        self.schedule_auto()
+        self.schedule_friends_auto()
 
     def export_config(self):
         path = filedialog.asksaveasfilename(title="Экспорт настроек", defaultextension=".json",
                                             filetypes=[("JSON", "*.json")])
         if not path:
             return
+        safe = dict(self.settings)
+        safe["rbx_cookie"] = ""      # сессия намеренно не выгружается в файл
         try:
-            Path(path).write_text(json.dumps({"settings": self.settings, "games": self.games,
-                                              "profiles": self.profiles, "mods": self.mods},
+            Path(path).write_text(json.dumps({"settings": safe, "games": self.games,
+                                              "profiles": self.profiles, "mods": self.mods,
+                                              "playtime": self.playtime},
                                              indent=4, ensure_ascii=False), encoding="utf-8")
-            self.toast("Настройки экспортированы", "ok")
-        except Exception as e:
-            self.toast(f"Ошибка экспорта: {e}", "err")
+        except OSError as err:
+            self.toast(f"Ошибка экспорта: {err}", "err")
+            return
+        self.toast("Настройки экспортированы (без сессии)", "ok")
 
     def import_config(self):
         path = filedialog.askopenfilename(title="Импорт настроек", filetypes=[("JSON", "*.json")])
@@ -1440,20 +3073,28 @@ class LauncherApp(ctk.CTk):
             return
         try:
             data = json.loads(Path(path).read_text(encoding="utf-8"))
-            self.settings.update(data.get("settings", {}))
-            if isinstance(data.get("games"), list):
-                self.games = [g for g in data["games"] if g.get("id")]
-            if isinstance(data.get("profiles"), list):
-                self.profiles = data["profiles"]
-            if isinstance(data.get("mods"), dict):
-                self.mods.update(data["mods"])
-            self.save_config()
-            self.refresh_controls()
-            self.rebuild_games()
-            self.refresh_profiles()
-            self.toast("Настройки импортированы", "ok")
-        except Exception as e:
-            self.toast(f"Ошибка импорта: {e}", "err")
+        except (OSError, json.JSONDecodeError) as err:
+            self.toast(f"Ошибка импорта: {err}", "err")
+            return
+        keep_cookie = self.settings.get("rbx_cookie", "")
+        keep_uid = self.settings.get("rbx_user_id", "")
+        self.settings.update(data.get("settings", {}))
+        self.settings["rbx_cookie"] = keep_cookie
+        self.settings["rbx_user_id"] = keep_uid
+        if isinstance(data.get("games"), list):
+            self.games = [g for g in data["games"] if g.get("id")]
+        if isinstance(data.get("profiles"), list):
+            self.profiles = data["profiles"]
+        if isinstance(data.get("mods"), dict):
+            self.mods.update(data["mods"])
+        if isinstance(data.get("playtime"), dict):
+            self.playtime = {str(k): int(v) for k, v in data["playtime"].items()}
+        self.save_config()
+        self.refresh_controls()
+        self.rebuild_games()
+        self.refresh_profiles()
+        self.refresh_stats()
+        self.toast("Настройки импортированы", "ok")
 
     def clear_logs(self):
         d = self.core.roblox_root / "logs"
@@ -1468,28 +3109,50 @@ class LauncherApp(ctk.CTk):
         p = self.scroll(container)
         self.page_head(p, "О программе", "Неофициальный лаунчер Roblox в стиле Bloxstrap.")
         c = self.card(p)
-        ctk.CTkLabel(c, text="RBX Launcher v3.1", font=F(18, "bold"),
+        ctk.CTkLabel(c, text="RBX Launcher v3.7", font=F(18, "bold"),
                      text_color=TEXT).pack(anchor="w", padx=18, pady=(16, 4))
-        ctk.CTkLabel(c, text="Графика 1–10, Shift Lock, громкость, FPS-анлокер и FastFlags,\n"
-                             "замена звуков / шрифтов / курсоров игры с бэкапом и восстановлением,\n"
-                             "библиотека игр с иконками, профили, история запусков, своя иконка приложения.\n"
+        ctk.CTkLabel(c, text="Вход через ваш браузер без внешних библиотек,\n"
+                             "друзья в игре и в сети с заходом к ним в один клик,\n"
+                             "подбор серверов по пингу и игрокам, VIP-ссылки приватных серверов,\n"
+                             "аварийное закрытие Roblox, учёт наигранного времени по каждой игре,\n"
+                             "графика 1–10, Shift Lock, громкость, FPS-анлокер и FastFlags,\n"
+                             "замена звуков / шрифтов / курсоров с бэкапом, библиотека и профили.\n"
                              "Не связан с Roblox Corporation.",
                      font=F(12), text_color=MUTED, justify="left").pack(anchor="w", padx=18, pady=(0, 14))
+        c4 = self.card(p, "СТАТИСТИКА ВРЕМЕНИ")
+        self.lbl_stats = ctk.CTkLabel(c4, text="", font=F(12), text_color=TEXT,
+                                      justify="left", wraplength=700)
+        self.lbl_stats.pack(anchor="w", padx=18, pady=(12, 14))
         c2 = self.card(p, "ИСТОРИЯ ЗАПУСКОВ")
         self.history_frame = ctk.CTkFrame(c2, fg_color="transparent")
         self.history_frame.pack(fill="x", padx=14, pady=(10, 14))
         c3 = self.card(p, "ПУТИ")
         self.lbl_paths = ctk.CTkLabel(c3, text="", font=F(11), text_color=MUTED,
-                                      justify="left", wraplength=660)
+                                      justify="left", wraplength=700)
         self.lbl_paths.pack(anchor="w", padx=18, pady=(12, 10))
         r = ctk.CTkFrame(c3, fg_color="transparent")
         r.pack(fill="x", padx=18, pady=(0, 16))
         ctk.CTkButton(r, text="Папка Roblox", height=34, corner_radius=10, font=F(12), fg_color=CARD2,
                       hover_color=BORDER, text_color=TEXT,
                       command=lambda: self.open_path(self.core.roblox_root)).pack(side="left")
+        ctk.CTkButton(r, text="Папка данных", height=34, corner_radius=10, font=F(12), fg_color=CARD2,
+                      hover_color=BORDER, text_color=TEXT,
+                      command=lambda: self.open_path(self.core.data_dir)).pack(side="left", padx=(10, 0))
         ctk.CTkButton(r, text="Папка бэкапов", height=34, corner_radius=10, font=F(12), fg_color=CARD2,
                       hover_color=BORDER, text_color=TEXT,
                       command=lambda: self.open_path(self.core.backup_dir)).pack(side="left", padx=(10, 0))
+
+    def refresh_stats(self):
+        total = sum(self.playtime.values())
+        lines = [f"Всего наиграно через лаунчер: {fmt_duration(total)}"]
+        top = sorted(self.playtime.items(), key=lambda kv: kv[1], reverse=True)[:5]
+        for pid, secs in top:
+            game = next((g for g in self.games if g["id"] == pid), None)
+            name = (game.get("name") if game else None) or f"Place {pid}"
+            lines.append(f"• {name} — {fmt_duration(secs)}")
+        if not top:
+            lines.append("Запустите игру из лаунчера — время начнёт считаться автоматически.")
+        self.lbl_stats.configure(text="\n".join(lines))
 
     def refresh_history(self):
         for w in self.history_frame.winfo_children():
@@ -1501,7 +3164,8 @@ class LauncherApp(ctk.CTk):
         for h in self.history[:12]:
             row = ctk.CTkFrame(self.history_frame, fg_color=CARD2, corner_radius=10)
             row.pack(fill="x", padx=4, pady=3)
-            ctk.CTkLabel(row, text=h.get("name") or h.get("id"), font=F(12, "bold"),
+            title = (h.get("name") or h.get("id")) + (" • VIP" if h.get("vip") else "")
+            ctk.CTkLabel(row, text=title, font=F(12, "bold"),
                          text_color=TEXT).pack(side="left", padx=(12, 8), pady=8)
             ctk.CTkLabel(row, text=h.get("ts", ""), font=F(11), text_color=MUTED).pack(side="left")
             ctk.CTkButton(row, text="▶ Ещё раз", width=90, height=28, corner_radius=8, font=F(11, "bold"),
@@ -1517,7 +3181,8 @@ class LauncherApp(ctk.CTk):
                          font=F(11), text_color=MUTED).pack(anchor="w")
             return
         for h in self.history[:6]:
-            ctk.CTkButton(self.recent_frame, text=f"▶ {h.get('name') or h.get('id')}", height=32,
+            label = f"▶ {h.get('name') or h.get('id')}" + (" • VIP" if h.get("vip") else "")
+            ctk.CTkButton(self.recent_frame, text=label, height=32,
                           corner_radius=10, font=F(12), fg_color=CARD, hover_color=CARD2,
                           text_color=TEXT, border_width=1, border_color=BORDER,
                           command=lambda i=h.get("id"), n=h.get("name"): self.launch_place(i, n)
@@ -1533,6 +3198,9 @@ class LauncherApp(ctk.CTk):
         self.toast_btn = ctk.CTkButton(self.toast_bar, text="Вернуть", width=80, height=26, corner_radius=8,
                                        font=F(11, "bold"), fg_color=CARD2, hover_color=BORDER,
                                        text_color=TEXT, command=self.do_undo)
+        self.session_lbl = ctk.CTkLabel(self.toast_bar, text="", font=F(12, "bold"), text_color=MUTED)
+        self.session_lbl.pack(side="right", padx=18)
+        self.update_session_label()
 
     def toast(self, msg, kind="info", undo=None):
         colors = {"info": MUTED, "ok": GREEN, "warn": AMBER, "err": RED}
@@ -1543,7 +3211,10 @@ class LauncherApp(ctk.CTk):
         else:
             self.toast_btn.pack_forget()
         if self._toast_after:
-            self.after_cancel(self._toast_after)
+            try:
+                self.after_cancel(self._toast_after)
+            except tk.TclError as err:
+                print(f"[Тост] отмена таймера: {err}")
         self._toast_after = self.after(6000, lambda: self.toast_lbl.configure(
             text="Готов к запуску", text_color=MUTED))
 
@@ -1553,15 +3224,26 @@ class LauncherApp(ctk.CTk):
             fn()
         self.toast_btn.pack_forget()
 
+    def post_ui(self, fn):
+        if self._closing:
+            return
+        try:
+            self.after(0, fn)
+        except tk.TclError as err:
+            print(f"[UI] окно закрыто, задача пропущена: {err}")
+
     def check_status(self):
         ver = self.core.get_latest_version_dir()
         if ver:
             self.status_chip.configure(text=f"●  Клиент найден: {ver.name}", text_color=GREEN)
         else:
             self.status_chip.configure(text="●  Клиент Roblox не найден", text_color=RED)
-        self.lbl_paths.configure(text=f"Roblox:  {self.core.roblox_root}\nДанные:  {self.core.data_dir}")
+        hidden = "скрытая" if self.core.hidden_ok else "обычная"
+        self.lbl_paths.configure(text=f"Roblox:  {self.core.roblox_root}\n"
+                                      f"Данные ({hidden}):  {self.core.data_dir}")
         self.lbl_flags_path.configure(text=str(ver / "ClientSettings" / "ClientAppSettings.json")
                                       if ver else "Клиент не найден")
+        self.update_friends_badge()
 
     def open_path(self, path):
         if not path:
@@ -1570,8 +3252,8 @@ class LauncherApp(ctk.CTk):
         try:
             Path(path).mkdir(parents=True, exist_ok=True)
             os.startfile(str(path))
-        except Exception:
-            self.toast("Не удалось открыть папку", "err")
+        except OSError as err:
+            self.toast(f"Не удалось открыть папку: {err}", "err")
 
     def open_clientsettings(self):
         ver = self.core.get_latest_version_dir()
@@ -1579,6 +3261,138 @@ class LauncherApp(ctk.CTk):
             self.open_path(ver / "ClientSettings")
         else:
             self.toast("Клиент Roblox не найден", "err")
+
+    # ---------------- KILL SWITCH ----------------
+    def on_kill_roblox(self):
+        self.toast("Закрываю Roblox…", "info")
+        threading.Thread(target=self._kill_worker, daemon=True).start()
+
+    def _kill_worker(self):
+        ok, msg = kill_roblox()
+        self.post_ui(lambda: self._kill_done(ok, msg))
+
+    def _kill_done(self, ok, msg):
+        if ok:
+            self.finish_session()
+        self.toast(msg, "ok" if ok else "warn")
+        self.check_status()
+
+    # ---------------- ТРЕКЕР ВРЕМЕНИ ----------------
+    def start_session(self, pid, name):
+        self.finish_session(silent=True)
+        now = time.monotonic()
+        self._session = {"pid": pid, "name": name or f"Place {pid}", "accum": 0.0,
+                         "last": now, "started": False, "running": False,
+                         "deadline": now + 240}
+        self.update_session_label()
+        self.schedule_poll()
+
+    def schedule_poll(self):
+        if self._closing or not self._session:
+            return
+        if self._poll_job:
+            try:
+                self.after_cancel(self._poll_job)
+            except tk.TclError as err:
+                print(f"[Трекер] отмена опроса: {err}")
+        self._poll_job = self.after(4000, self._poll_tick)
+
+    def _poll_tick(self):
+        self._poll_job = None
+        if self._closing or not self._session:
+            return
+        threading.Thread(target=self._poll_worker, daemon=True).start()
+
+    def _poll_worker(self):
+        running = roblox_running()
+        self.post_ui(lambda: self._poll_result(running))
+
+    def _poll_result(self, running):
+        if self._closing:
+            return
+        s = self._session
+        if not s:
+            return
+        now = time.monotonic()
+        s["running"] = running
+        if running:
+            if not s["started"]:
+                s["started"] = True
+                s["last"] = now
+                self.toast(f"Сессия началась: {s['name']}", "ok")
+            else:
+                s["accum"] += max(0.0, min(now - s["last"], 15.0))
+                s["last"] = now
+        elif s["started"]:
+            self.finish_session()
+            return
+        elif now > s["deadline"]:
+            self._session = None
+            self.toast("Roblox так и не запустился — сессия не засчитана", "warn")
+            self.update_session_label()
+            return
+        self.update_session_label()
+        self.schedule_poll()
+
+    def finish_session(self, silent=False):
+        s = self._session
+        self._session = None
+        if self._poll_job:
+            try:
+                self.after_cancel(self._poll_job)
+            except tk.TclError as err:
+                print(f"[Трекер] отмена опроса: {err}")
+            self._poll_job = None
+        if not s or not s["started"]:
+            self.update_session_label()
+            return
+        secs = int(s["accum"])
+        if secs < 5:
+            if not silent:
+                self.toast("Сессия слишком короткая — время не засчитано", "info")
+            self.update_session_label()
+            return
+        self.playtime[s["pid"]] = int(self.playtime.get(s["pid"], 0)) + secs
+        self.save_config()
+        self.rebuild_games()
+        self.refresh_stats()
+        self.update_session_label()
+        if not silent:
+            self.toast(f"Сессия завершена: {s['name']} • +{fmt_duration(secs)}", "ok")
+
+    def update_session_label(self):
+        if not self.session_lbl.winfo_exists():
+            return
+        s = self._session
+        if s and s["started"]:
+            live = s["accum"] + (max(0.0, min(time.monotonic() - s["last"], 15.0)) if s["running"] else 0)
+            self.session_lbl.configure(text=f"● В игре: {s['name']} • {fmt_clock(live)}", text_color=GREEN)
+        elif s:
+            self.session_lbl.configure(text="● Ждём запуск Roblox…", text_color=AMBER)
+        else:
+            self.session_lbl.configure(text=f"Всего наиграно: {fmt_duration(sum(self.playtime.values()))}",
+                                       text_color=MUTED)
+
+    def tick_clock(self):
+        if self._closing:
+            return
+        self.update_session_label()
+        self._clock_job = self.after(1000, self.tick_clock)
+
+    def on_close(self):
+        self.finish_session(silent=True)
+        self._closing = True
+        self.cancel_auto()
+        self.cancel_friends_auto()
+        self.cancel_grab()
+        for job in (self._poll_job, self._clock_job, self._banner_after,
+                    self._grid_after, self._toast_after):
+            if job:
+                try:
+                    self.after_cancel(job)
+                except tk.TclError as err:
+                    print(f"[Закрытие] отмена таймера: {err}")
+        self.destroy()
 
     # ---------------- живые настройки ----------------
     def on_gfx(self, v):
@@ -1671,12 +3485,11 @@ class LauncherApp(ctk.CTk):
     def refresh_mod_labels(self, cat):
         if cat == "sounds":
             for name, lbl in self.sound_status.items():
+                if not lbl.winfo_exists():
+                    continue
                 mod = self.core.is_modified(cat, name)
-                try:
-                    lbl.configure(text="изменён" if mod else "оригинал",
-                                  text_color=AMBER if mod else MUTED)
-                except Exception:
-                    pass
+                lbl.configure(text="изменён" if mod else "оригинал",
+                              text_color=AMBER if mod else MUTED)
         elif cat == "fonts":
             self.refresh_font_status()
         elif cat == "cursors":
@@ -1700,27 +3513,20 @@ class LauncherApp(ctk.CTk):
         a = self.accent
         hov = mix(a, "#FFFFFF", 0.18)
         for s in self._accent_sliders:
-            try:
+            if s.winfo_exists():
                 s.configure(progress_color=a, button_color=a, button_hover_color=mix(a, "#FFFFFF", 0.25))
-            except Exception:
-                pass
         for s in self._accent_switches:
-            try:
+            if s.winfo_exists():
                 s.configure(progress_color=a)
-            except Exception:
-                pass
         for b in self._accent_buttons:
-            try:
+            if b.winfo_exists():
                 b.configure(fg_color=a, hover_color=hov)
-            except Exception:
-                pass
         for n, b in self.swatches.items():
             b.configure(border_color=TEXT if n == self.settings["accent"] else CARD)
-        try:
-            self.opt_render.configure(button_hover_color=a)
-            self.opt_lcursor.configure(button_hover_color=a)
-        except Exception:
-            pass
+        for opt in (self.opt_render, self.opt_lcursor, self.opt_srv_game, self.opt_srv_mode,
+                    self.opt_srv_pages, self.opt_friends_filter, self.opt_browser):
+            if opt.winfo_exists():
+                opt.configure(button_hover_color=a)
         self.logo_img = ctk.CTkImage(make_logo(a), size=(42, 42))
         self.logo_label.configure(image=self.logo_img)
         for kind, b in self.cursor_buttons.items():
@@ -1731,10 +3537,15 @@ class LauncherApp(ctk.CTk):
     # ---------------- баннер / сетка ----------------
     def schedule_banner(self):
         if self._banner_after:
-            self.after_cancel(self._banner_after)
+            try:
+                self.after_cancel(self._banner_after)
+            except tk.TclError as err:
+                print(f"[Баннер] отмена таймера: {err}")
         self._banner_after = self.after(140, self.regen_banner)
 
     def regen_banner(self):
+        if self._closing or not self.banner.winfo_exists():
+            return
         w = self.banner.winfo_width()
         h = self.banner.winfo_height()
         if w < 50 or h < 50:
@@ -1746,7 +3557,10 @@ class LauncherApp(ctk.CTk):
     def schedule_grid(self, width):
         self._grid_width = width
         if self._grid_after:
-            self.after_cancel(self._grid_after)
+            try:
+                self.after_cancel(self._grid_after)
+            except tk.TclError as err:
+                print(f"[Сетка] отмена таймера: {err}")
         self._grid_after = self.after(140, self.rebuild_games)
 
     def on_search(self):
@@ -1754,16 +3568,18 @@ class LauncherApp(ctk.CTk):
         self.rebuild_games()
 
     def rebuild_games(self):
+        if self._closing or not self.games_grid.winfo_exists():
+            return
         for w in self.games_grid.winfo_children():
             w.destroy()
         self.card_buttons.clear()
-        cols = max(2, (self._grid_width - 10) // 170)
+        cols = max(2, (self._grid_width - 10) // 172)
         shown = [g for g in self.games
                  if self._search in (g.get("name") or "").lower() or self._search in g["id"]]
         self.lbl_count.configure(text=f"{len(shown)} из {len(self.games)}")
         if not shown:
             ctk.CTkLabel(self.games_grid,
-                         text="Ничего не найдено. Вставьте Place ID внизу и нажмите «＋ В библиотеку».",
+                         text="Ничего не найдено. Вставьте Place ID или VIP-ссылку внизу и нажмите «＋ В библиотеку».",
                          font=F(12), text_color=MUTED).grid(row=0, column=0, columnspan=cols, pady=20)
             return
         for i, g in enumerate(shown):
@@ -1772,16 +3588,25 @@ class LauncherApp(ctk.CTk):
     def make_card(self, g, row, col):
         pid = g["id"]
         name = g.get("name") or f"Place {pid}"
+        secs = int(self.playtime.get(pid, 0))
+        line3 = f"⏱ {fmt_duration(secs)}" if secs else "⏱ ещё не играли"
+        if g.get("link_code"):
+            line3 += " • VIP"
         frame = ctk.CTkFrame(self.games_grid, fg_color="transparent")
         frame.grid(row=row, column=col, padx=5, pady=5, sticky="nsew")
         self.games_grid.grid_columnconfigure(col, weight=1)
         icon = self.icons.get(pid) or ctk.CTkImage(make_avatar(name, pid), size=(84, 84))
-        btn = ctk.CTkButton(frame, text=f"{name}\nID {pid}", image=icon, compound="top",
-                            width=160, height=170, corner_radius=14, font=F(12, "bold"),
-                            fg_color=CARD, hover_color=CARD2, border_width=1, border_color=BORDER,
-                            text_color=TEXT, command=lambda p=pid, n=name: self.launch_place(p, n))
+        btn = ctk.CTkButton(frame, text=f"{name}\nID {pid}\n{line3}", image=icon, compound="top",
+                            width=162, height=186, corner_radius=14, font=F(12, "bold"),
+                            fg_color=CARD, hover_color=CARD2, border_width=1,
+                            border_color=self.accent if g.get("link_code") else BORDER,
+                            text_color=TEXT,
+                            command=lambda p=pid, n=name: self.launch_place(p, n))
         btn.pack(fill="both", expand=True)
         self.card_buttons[pid] = btn
+        ctk.CTkButton(frame, text="🌐", width=26, height=24, corner_radius=12, font=F(11),
+                      fg_color=mix(CARD, "#000000", 0.25), hover_color=self.accent, text_color=MUTED,
+                      command=lambda p=pid: self.open_servers_for(p)).place(relx=1.0, x=-36, y=8, anchor="ne")
         ctk.CTkButton(frame, text="✕", width=24, height=24, corner_radius=12, font=F(11, "bold"),
                       fg_color=mix(CARD, "#000000", 0.25), hover_color=RED, text_color=MUTED,
                       command=lambda p=pid: self.delete_game(p)).place(relx=1.0, x=-8, y=8, anchor="ne")
@@ -1794,20 +3619,17 @@ class LauncherApp(ctk.CTk):
                 try:
                     self.icons[g["id"]] = ctk.CTkImage(Image.open(f).convert("RGBA"), size=(84, 84))
                     continue
-                except Exception:
-                    pass
+                except (OSError, ValueError) as err:
+                    print(f"[Иконка игры {g['id']}] {err}")
             threading.Thread(target=self.fetch_worker, args=(g["id"],), daemon=True).start()
 
     def fetch_worker(self, pid):
-        info = RobloxCore.fetch_remote(pid)
-        try:
-            self.after(0, lambda: self.apply_remote(pid, info))
-        except Exception:
-            pass
+        info = self.core.fetch_remote(pid)
+        self.post_ui(lambda: self.apply_remote(pid, info))
 
     def apply_remote(self, pid, info):
         game = next((g for g in self.games if g["id"] == pid), None)
-        if not game:
+        if not game or self._closing:
             return
         changed = False
         if info.get("name") and (not game.get("name") or game["name"] == f"Place {pid}"):
@@ -1819,31 +3641,33 @@ class LauncherApp(ctk.CTk):
                 self.icons[pid] = ctk.CTkImage(Image.open(io.BytesIO(info["icon"])).convert("RGBA"),
                                                size=(84, 84))
                 changed = True
-            except Exception:
-                pass
+            except (OSError, ValueError) as err:
+                print(f"[Иконка игры {pid}] {err}")
         if changed:
             self.save_config()
-            btn = self.card_buttons.get(pid)
-            if btn:
-                try:
-                    btn.configure(text=f"{game.get('name')}\nID {pid}", image=self.icons.get(pid))
-                except Exception:
-                    pass
+            self.rebuild_games()
 
     def on_add(self):
-        pid = RobloxCore.parse_place_id(self.entry_place.get())
+        pid, code = RobloxCore.parse_link(self.entry_place.get())
         if not pid:
-            self.toast("Введите Place ID или ссылку на игру", "err")
+            self.toast("Введите Place ID, ссылку на игру или VIP-ссылку", "err")
             return
-        if any(g["id"] == pid for g in self.games):
-            self.toast("Эта игра уже в библиотеке", "warn")
+        existing = next((g for g in self.games if g["id"] == pid), None)
+        if existing:
+            if code and existing.get("link_code") != code:
+                existing["link_code"] = code
+                self.save_config()
+                self.rebuild_games()
+                self.toast("VIP-код приватного сервера обновлён", "ok")
+            else:
+                self.toast("Эта игра уже в библиотеке", "warn")
             return
-        self.games.append({"id": pid, "name": f"Place {pid}"})
+        self.games.append({"id": pid, "name": f"Place {pid}", "link_code": code})
         self.save_config()
         self.entry_place.delete(0, "end")
         self.rebuild_games()
         threading.Thread(target=self.fetch_worker, args=(pid,), daemon=True).start()
-        self.toast(f"Игра {pid} добавлена в библиотеку", "ok")
+        self.toast(f"Игра {pid} добавлена" + (" • VIP-сервер" if code else ""), "ok")
 
     def delete_game(self, pid):
         idx = next((i for i, g in enumerate(self.games) if g["id"] == pid), None)
@@ -1861,11 +3685,46 @@ class LauncherApp(ctk.CTk):
         self.rebuild_games()
         self.toast(f"Возвращено: {game.get('name')}", "ok")
 
+    # ---------------- вставка ----------------
+    def install_entry_editing(self):
+        total = 0
+
+        def walk(widget):
+            nonlocal total
+            for child in widget.winfo_children():
+                if isinstance(child, ctk.CTkEntry):
+                    attach_entry_editing(child, report=self.toast, accent=self.accent)
+                    total += 1
+                walk(child)
+
+        walk(self)
+        print(f"[Ввод] обработчики подключены к {total} полям")
+
+    def paste_place_from_clipboard(self):
+        inner_entry(self.entry_place).focus_set()
+        if entry_paste(self.entry_place, replace_all=True):
+            pid, code = RobloxCore.parse_link(self.entry_place.get())
+            if pid and code:
+                self.toast(f"Вставлено • Place ID {pid} • VIP-сервер", "ok")
+            elif pid:
+                self.toast(f"Вставлено • Place ID: {pid}", "ok")
+            else:
+                self.toast("Вставлено из буфера обмена", "ok")
+        else:
+            self.toast("Буфер обмена пуст — скопируйте ссылку или Place ID", "warn")
+
+    def paste_server_place(self):
+        inner_entry(self.entry_srv_place).focus_set()
+        if entry_paste(self.entry_srv_place, replace_all=True):
+            self.toast("Place ID вставлен из буфера", "ok")
+        else:
+            self.toast("Буфер обмена пуст", "warn")
+
     # ---------------- запуск ----------------
-    def record_history(self, pid, name):
+    def record_history(self, pid, name, vip=False):
         self.history = [h for h in self.history if h.get("id") != pid]
         self.history.insert(0, {"id": pid, "name": name or f"Place {pid}",
-                                "ts": time.strftime("%d.%m.%Y %H:%M")})
+                                "ts": time.strftime("%d.%m.%Y %H:%M"), "vip": bool(vip)})
         self.history = self.history[:12]
         self.save_config()
         self.refresh_recent()
@@ -1879,13 +3738,18 @@ class LauncherApp(ctk.CTk):
 
     def after_launch(self):
         if self.settings["close_after"]:
-            self.after(900, self.destroy)
+            self.after(900, self.on_close)
 
-    def launch_place(self, pid, name=None):
+    def launch_place(self, pid, name=None, code=None):
+        game = next((g for g in self.games if g["id"] == pid), None)
+        if code is None and game:
+            code = game.get("link_code")
+        name = name or (game.get("name") if game else None) or f"Place {pid}"
         self.apply_before_launch(quiet=True)
-        self.core.launch_place(pid)
-        self.record_history(pid, name)
-        self.toast(f"Запуск: {name or pid} …", "ok")
+        self.core.launch_place(pid, code)
+        self.record_history(pid, name, vip=bool(code))
+        self.start_session(pid, name)
+        self.toast(f"Запуск: {name}" + (" • приватный сервер" if code else ""), "ok")
         self.after_launch()
 
     def on_menu(self):
@@ -1895,38 +3759,20 @@ class LauncherApp(ctk.CTk):
         self.after_launch()
 
     def on_play(self):
-        pid = RobloxCore.parse_place_id(self.entry_place.get())
-        self.apply_before_launch(quiet=False)
-        if pid:
-            game = next((g for g in self.games if g["id"] == pid), None)
-            self.core.launch_place(pid)
-            self.record_history(pid, game.get("name") if game else None)
-            self.toast(f"Запуск игры {pid} …", "ok")
-        else:
+        pid, code = RobloxCore.parse_link(self.entry_place.get())
+        if not pid:
+            if code:
+                self.toast("В ссылке есть код приватного сервера, но не найден Place ID", "err")
+                return
+            self.apply_before_launch(quiet=False)
             if self.core.launch_menu():
                 self.toast("Запуск клиента Roblox …", "ok")
-        self.after_launch()
+            self.after_launch()
+            return
+        self.launch_place(pid, code=code)
 
 
 if __name__ == "__main__":
     set_taskbar_id()
     app = LauncherApp()
-
-    def fix_russian_shortcuts(event):
-        if event.state & 0x4:
-            if event.keycode == 86:
-                event.widget.event_generate("<<Paste>>")
-                return "break"
-            elif event.keycode == 67:
-                event.widget.event_generate("<<Copy>>")
-                return "break"
-            elif event.keycode == 88:
-                event.widget.event_generate("<<Cut>>")
-                return "break"
-            elif event.keycode == 65:
-                event.widget.event_generate("<<SelectAll>>")
-                return "break"
-
-    app.bind_all("<KeyPress>", fix_russian_shortcuts, add="+")
     app.mainloop()
-
